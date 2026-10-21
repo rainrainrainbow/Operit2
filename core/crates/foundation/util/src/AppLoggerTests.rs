@@ -14,6 +14,7 @@ struct TestFileSystemHost {
     fail_inspect: bool,
     fail_directory: bool,
     fail_write: Option<String>,
+    append_count: std::sync::atomic::AtomicUsize,
 }
 
 impl FileSystemHost for TestFileSystemHost {
@@ -61,6 +62,7 @@ impl FileSystemHost for TestFileSystemHost {
             return Err(HostError::new("Parent directory does not exist"));
         }
         if append {
+            self.append_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             storage
                 .files
                 .entry(path.into())
@@ -80,8 +82,14 @@ impl FileSystemHost for TestFileSystemHost {
         unreachable!("unrelated file-system operation")
     }
 
-    fn readFile(&self, _path: &str) -> HostResult<String> {
-        unreachable!("unrelated file-system operation")
+    fn readFile(&self, path: &str) -> HostResult<String> {
+        self.storage
+            .lock()
+            .unwrap()
+            .files
+            .get(path)
+            .cloned()
+            .ok_or_else(|| HostError::new("File does not exist"))
     }
 
     fn readFileWithLimit(&self, _path: &str, _maxBytes: usize) -> HostResult<String> {
@@ -245,4 +253,172 @@ fn failed_configuration_keeps_memory_logs_and_can_recover() {
     let storage = recovered.storage.lock().unwrap();
     assert!(storage.files[LOG].contains("file logging recovered"));
     assert!(storage.files[PACKAGE_LOG].contains("file logging recovered"));
+}
+
+/// Coalesces nested synchronous scopes while preserving formatted records and explicit host ownership.
+#[test]
+fn file_write_batches_preserve_records_and_flush_once_per_host() {
+    let first = Arc::new(TestFileSystemHost::default());
+    let second = Arc::new(TestFileSystemHost::default());
+    let first_host: Arc<dyn FileSystemHost> = first.clone();
+    let second_host: Arc<dyn FileSystemHost> = second.clone();
+    let path = "/runtime/logs/operit.log";
+    ensure_log_file(&first_host, path).unwrap();
+    ensure_log_file(&second_host, path).unwrap();
+    {
+        let _outer = AppLogger::batch_file_writes();
+        append_line(&first_host, path, "12:00:00.001 first\n");
+        {
+            let _inner = AppLogger::batch_file_writes();
+            append_line(&first_host, path, "12:00:00.002 second\n");
+            append_line(&second_host, path, "12:00:00.003 other-host\n");
+        }
+        assert_eq!(first.storage.lock().unwrap().files[path], "");
+    }
+    assert_eq!(first.storage.lock().unwrap().files[path], "12:00:00.001 first\n12:00:00.002 second\n");
+    assert_eq!(second.storage.lock().unwrap().files[path], "12:00:00.003 other-host\n");
+    assert_eq!(first.append_count.load(std::sync::atomic::Ordering::Relaxed), 1);
+    assert_eq!(second.append_count.load(std::sync::atomic::Ordering::Relaxed), 1);
+    append_line(&first_host, path, "12:00:00.004 outside\n");
+    assert_eq!(first.append_count.load(std::sync::atomic::Ordering::Relaxed), 2);
+}
+
+/// Flushes records before a failed synchronous execution leaves its thread.
+#[test]
+fn file_write_batches_flush_when_execution_unwinds() {
+    let host = Arc::new(TestFileSystemHost::default());
+    let files: Arc<dyn FileSystemHost> = host.clone();
+    let path = "/runtime/logs/operit.log";
+    ensure_log_file(&files, path).unwrap();
+    let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _batch = AppLogger::batch_file_writes();
+        append_line(&files, path, "execution failed\n");
+        panic!("fixture execution failure");
+    }));
+    assert!(failure.is_err());
+    assert_eq!(host.storage.lock().unwrap().files[path], "execution failed\n");
+    assert_eq!(host.append_count.load(std::sync::atomic::Ordering::Relaxed), 1);
+}
+
+
+/// Flushes each poll before yielding and keeps unrelated work outside the suspended future's batch.
+#[test]
+fn future_file_write_batches_flush_before_pending() {
+    use std::future::{poll_fn, Future};
+    use std::task::{Context, Poll, Waker};
+    let host = Arc::new(TestFileSystemHost::default());
+    let files: Arc<dyn FileSystemHost> = host.clone();
+    let path = "/runtime/logs/operit.log";
+    ensure_log_file(&files, path).unwrap();
+    let mut polls = 0;
+    let mut future = Box::pin(AppLogger::batch_future_file_writes(poll_fn(|_| {
+        append_line(&files, path, "first record\n");
+        append_line(&files, path, "second record\n");
+        polls += 1;
+        if polls == 1 { Poll::Pending } else { Poll::Ready(42) }
+    })));
+    let _: &dyn Send = &future;
+    let mut context = Context::from_waker(Waker::noop());
+    assert!(future.as_mut().poll(&mut context).is_pending());
+    assert_eq!(host.append_count.load(std::sync::atomic::Ordering::Relaxed), 1);
+    assert_eq!(host.storage.lock().unwrap().files[path], "first record\nsecond record\n");
+    append_line(&files, path, "unrelated task\n");
+    assert_eq!(host.append_count.load(std::sync::atomic::Ordering::Relaxed), 2);
+    assert_eq!(future.as_mut().poll(&mut context), Poll::Ready(42));
+    assert_eq!(host.append_count.load(std::sync::atomic::Ordering::Relaxed), 3);
+}
+
+/// Builds one oversized log body with line-length-tagged records.
+fn oversize_log_body(records: usize, line_bytes: usize) -> String {
+    let filler = "x".repeat(line_bytes);
+    (0..records)
+        .map(|index| format!("record {index} {filler}\n"))
+        .collect()
+}
+
+/// Evicts the oldest records of an oversized log file and keeps the newest.
+#[test]
+fn oversize_log_file_evicts_oldest_records() {
+    let host = Arc::new(TestFileSystemHost::default());
+    let files: Arc<dyn FileSystemHost> = host.clone();
+    let path = "/runtime/logs/operit.log";
+    ensure_log_file(&files, path).unwrap();
+    let body = oversize_log_body(640, 8 * 1024);
+    files.writeFile(path, &body, true).unwrap();
+    assert!(host.storage.lock().unwrap().files[path].len() as i64 > LOG_FILE_MAX_BYTES);
+
+    evict_log_file_oldest(&files, path);
+    let trimmed = host.storage.lock().unwrap().files[path].clone();
+    assert!(trimmed.contains("oldest records evicted"));
+    assert!(trimmed.contains("record 639 "), "newest records must survive");
+    assert!(!trimmed.contains("record 0 "), "oldest records must be evicted");
+    assert!(trimmed.len() > LOG_FILE_KEEP_BYTES as usize / 2, "roughly half the cap is kept");
+    assert!(trimmed.lines().next().unwrap().contains("AppLogger"));
+
+    let second_pass = trimmed.clone();
+    evict_log_file_oldest(&files, path);
+    assert_eq!(host.storage.lock().unwrap().files[path], second_pass, "must be a no-op under the cap");
+}
+
+/// Trims a legacy oversized log file when the logger binds its path.
+#[test]
+fn binding_trims_oversized_legacy_log_file() {
+    let host = Arc::new(TestFileSystemHost::default());
+    let path = "/runtime/logs/operit.log";
+    {
+        let mut storage = host.storage.lock().unwrap();
+        storage.directories.insert("/runtime/logs".into());
+        storage.files.insert(path.into(), oversize_log_body(640, 8 * 1024));
+    }
+    let files: Arc<dyn FileSystemHost> = host.clone();
+    ensure_log_file(&files, path).unwrap();
+    let trimmed = host.storage.lock().unwrap().files[path].clone();
+    assert!(trimmed.len() as i64 <= LOG_FILE_MAX_BYTES);
+    assert!(trimmed.contains("oldest records evicted"));
+}
+
+/// Keeps whole records only, including across multi-byte character cuts.
+#[test]
+fn newest_log_records_keeps_whole_lines_only() {
+    let content = "first\nsecond\nthird\n";
+    assert_eq!(newest_log_records(content, 50).as_deref(), Some(content));
+    assert_eq!(
+        newest_log_records(content, 8).as_deref(),
+        Some("third\n"),
+        "a cut inside a record drops that partial record"
+    );
+    assert_eq!(
+        newest_log_records("é\n中文记录\nlast\n", 6).as_deref(),
+        Some("last\n"),
+        "the cut advances past a split multi-byte character"
+    );
+    assert_eq!(newest_log_records("one-single-record", 4), None);
+}
+
+/// Evicts the oldest in-memory records once the history exceeds its cap.
+#[test]
+fn memory_history_is_capped_and_keeps_newest_entries() {
+    let mut entries: Vec<LogEntry> = Vec::new();
+    for index in 0..(MAX_MEMORY_ENTRIES + 1024) {
+        push_entry_capped(
+            &mut entries,
+            LogEntry {
+                priority: INFO,
+                verbose_level: None,
+                tag: "RetentionTest".into(),
+                message: format!("entry {index}"),
+                throwable: None,
+                timestamp_ms: index as u128,
+            },
+        );
+    }
+    // One overflow pass drains down to KEEP; the remainder never crosses the cap again.
+    let total = MAX_MEMORY_ENTRIES + 1024;
+    assert_eq!(entries.len(), KEEP_MEMORY_ENTRIES + (total - MAX_MEMORY_ENTRIES - 1));
+    assert!(entries.len() <= MAX_MEMORY_ENTRIES);
+    assert_eq!(
+        entries[0].message,
+        format!("entry {}", MAX_MEMORY_ENTRIES + 1 - KEEP_MEMORY_ENTRIES)
+    );
+    assert_eq!(entries.last().unwrap().message, format!("entry {}", total - 1));
 }

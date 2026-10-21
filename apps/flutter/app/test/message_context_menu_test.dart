@@ -8,9 +8,85 @@ import 'package:operit2/core/link/CoreLinkProtocol.dart';
 import 'package:operit2/core/proxy/generated/CoreProxyClients.g.dart';
 import 'package:operit2/core/proxy/generated/CoreProxyModels.g.dart';
 import 'package:operit2/ui/features/chat/components/MessageContextMenu.dart';
+import 'package:operit2/ui/common/components/RetainedPage.dart';
 
-/// Verifies every selected reply can be deleted when another revision exists.
+/// Verifies message editing, selected-revision deletion and generic plugin menu dispatch.
 void main() {
+  test(
+    'copy preserves plugin-owned markup without interpreting its business',
+    () {
+      const text = '<memory>Plugin-owned payload</memory>\nVisible message';
+      expect(cleanMessageContent(text), text);
+    },
+  );
+
+  for (final sender in ['user', 'ai']) {
+    testWidgets('native $sender menu preserves its editing action', (
+      tester,
+    ) async {
+      await _openMenu(
+        tester,
+        sender: sender,
+        selectedVariantIndex: 0,
+        variantCount: 1,
+      );
+      expect(find.text('加入记忆队列'), findsNothing);
+      expect(find.text('修改记忆'), sender == 'ai' ? findsOneWidget : findsNothing);
+    });
+  }
+
+  for (final selectedVariantIndex in <int>[0, 1, 2]) {
+    testWidgets(
+      'AI memory edit forwards selected revision $selectedVariantIndex to the message editor',
+      (tester) async {
+        final selected = <ChatMessage>[];
+        await _openMenu(
+          tester,
+          selectedVariantIndex: selectedVariantIndex,
+          variantCount: 3,
+          onSelectMessageToEdit: selected.add,
+        );
+        await tester.tap(find.text('修改记忆'));
+        await tester.pumpAndSettle();
+        expect(selected, hasLength(1));
+        expect(selected.single.timestamp, 123);
+        expect(selected.single.sender, 'ai');
+        expect(selected.single.selectedVariantIndex, selectedVariantIndex);
+        expect(selected.single.pluginExtensions, {
+          'arbitrary.plugin': {'opaque': 'unchanged'},
+        });
+        expect(tester.takeException(), isNull);
+      },
+    );
+  }
+
+  testWidgets(
+    'forwards arbitrary registered action and opaque message namespace',
+    (tester) async {
+      final bridge = _MessageMenuBridge(withPluginAction: true);
+      await _openMenu(
+        tester,
+        bridge: bridge,
+        selectedVariantIndex: 2,
+        variantCount: 3,
+      );
+      await tester.tap(find.text('Opaque plugin action'));
+      await tester.pumpAndSettle();
+      expect(bridge.invocations, hasLength(1));
+      final args = bridge.invocations.single;
+      expect(args['containerPackageName'], 'arbitrary.plugin');
+      expect(args['itemId'], 'opaque_action');
+      expect(args['chatId'], 'chat');
+      final message = args['message'] as Map;
+      expect(message['timestamp'], 123);
+      expect(message['selectedVariantIndex'], 2);
+      expect(message['pluginExtensions'], {
+        'arbitrary.plugin': {'opaque': 'unchanged'},
+      });
+      expect(tester.takeException(), isNull);
+    },
+  );
+
   testWidgets(
     'does not offer variant deletion for a reply without alternates',
     (tester) async {
@@ -57,67 +133,112 @@ Future<void> _openMenu(
   WidgetTester tester, {
   required int selectedVariantIndex,
   required int variantCount,
+  String sender = 'ai',
+  _MessageMenuBridge? bridge,
   MessageVariantAction? onDeleteMessageVariant,
+  MessageSelectionAction? onSelectMessageToEdit,
   Future<void> Function()? onRefresh,
 }) async {
   await tester.binding.setSurfaceSize(const Size(800, 1200));
   addTearDown(() => tester.binding.setSurfaceSize(null));
-  final clients = GeneratedCoreProxyClients(_MessageMenuBridge());
+  final clients = GeneratedCoreProxyClients(bridge ?? _MessageMenuBridge());
   await tester.pumpWidget(
     MaterialApp(
       home: Scaffold(
-        body: Center(
-          child: MessageContextMenu(
-            message: ChatMessage(
-              sender: 'ai',
-              parts: const <MessagePart>[],
-              timestamp: 123,
-              roleName: 'assistant',
-              selectedVariantIndex: selectedVariantIndex,
-              variantCount: variantCount,
-              provider: 'test',
-              modelName: 'test',
-              inputTokens: 0,
-              outputTokens: 0,
-              cachedInputTokens: 0,
-              sentAt: 0,
-              outputDurationMs: 0,
-              waitDurationMs: 0,
-              completedAt: 1,
-              displayMode: ChatMessageDisplayMode.normal,
-              isFavorite: false,
-              contentStream: null,
-            ),
-            chatId: 'chat',
-            messageIndex: 0,
-            clients: clients,
-            packageManager: clients.application.packageManager(),
-            onToggleFavoriteMessage: (timestamp, isFavorite) async {},
-            onDeleteMessageVariant: onDeleteMessageVariant,
-            onRefresh: onRefresh,
-            child: const SizedBox(
-              width: 200,
-              height: 60,
-              child: Text('Assistant reply'),
+        body: Padding(
+          padding: const EdgeInsets.only(left: 80, top: 100),
+          child: RetainedPage(
+            active: true,
+            child: Center(
+              child: MessageContextMenu(
+                message: ChatMessage(
+                  pluginExtensions: const {
+                    'arbitrary.plugin': {'opaque': 'unchanged'},
+                  },
+                  sender: sender,
+                  parts: const <MessagePart>[],
+                  timestamp: 123,
+                  roleName: 'assistant',
+                  selectedVariantIndex: selectedVariantIndex,
+                  variantCount: variantCount,
+                  provider: 'test',
+                  modelName: 'test',
+                  inputTokens: 0,
+                  outputTokens: 0,
+                  cachedInputTokens: 0,
+                  sentAt: 0,
+                  outputDurationMs: 0,
+                  waitDurationMs: 0,
+                  completedAt: 1,
+                  displayMode: ChatMessageDisplayMode.normal,
+                  isFavorite: false,
+                  contentStream: null,
+                ),
+                chatId: 'chat',
+                messageIndex: 0,
+                clients: clients,
+                packageManager: clients.application.packageManager(),
+                onToggleFavoriteMessage: (timestamp, isFavorite) async {},
+                onDeleteMessageVariant: onDeleteMessageVariant,
+                onSelectMessageToEdit: onSelectMessageToEdit,
+                onRefresh: onRefresh,
+                child: const SizedBox(
+                  width: 200,
+                  height: 60,
+                  child: Text('Assistant reply'),
+                ),
+              ),
             ),
           ),
         ),
       ),
     ),
   );
+  final anchor = tester.getCenter(find.text('Assistant reply'));
   await tester.longPress(find.text('Assistant reply'));
   await tester.pumpAndSettle();
-  expect(find.text('重新生成'), findsOneWidget);
+  expect(find.text(sender == 'ai' ? '重新生成' : '编辑并重发'), findsOneWidget);
+  final firstItem = tester.getRect(
+    find.byWidgetPredicate((widget) => widget is PopupMenuItem).first,
+  );
+  expect(firstItem.right, closeTo(anchor.dx + 1, 0.1));
+  expect(firstItem.top, closeTo(anchor.dy + 8, 0.1));
 }
 
 /// Supplies an empty extension menu through the actual Core bridge codec.
 class _MessageMenuBridge extends OperitRuntimeBridge {
+  _MessageMenuBridge({this.withPluginAction = false});
+  final bool withPluginAction;
+  final invocations = <Map<String, Object?>>[];
+
   /// Returns only the extension-menu response expected by this fixture.
   @override
   Future<Uint8List> callBytes(CoreCallRequest request) async {
     expect(request.target, 'core/application.packageManager');
-    expect(request.methodName, 'getToolPkgChatMessageMenuItems');
-    return encodeCoreLink(<Object?>[0, <Object?>[]]);
+    switch (request.methodName) {
+      case 'getToolPkgChatMessageMenuItems':
+        return encodeCoreLink(<Object?>[
+          0,
+          [
+            if (withPluginAction)
+              const ToolPkgChatMessageMenuItem(
+                containerPackageName: 'arbitrary.plugin',
+                itemId: 'opaque_action',
+                title: 'Opaque plugin action',
+                icon: null,
+                order: 1,
+                dialog: null,
+              ).toJson(),
+          ],
+        ]);
+      case 'invokeToolPkgChatMessageMenuItem':
+        invocations.add(Map<String, Object?>.from(request.args as Map));
+        return encodeCoreLink(<Object?>[0, null]);
+      default:
+        throw StateError(
+          'Unexpected host menu operation: ${request.methodName}',
+        );
+    }
   }
 
   /// Rejects push operations outside this menu fixture.

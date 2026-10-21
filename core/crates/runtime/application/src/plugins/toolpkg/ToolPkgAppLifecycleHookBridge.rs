@@ -20,22 +20,11 @@ struct AppLifecycleReplayEvent {
 pub struct ToolPkgAppLifecycleHookBridge;
 
 impl ToolPkgAppLifecycleHookBridge {
-    /// Registers app lifecycle hooks for one application runtime.
-    pub fn register(runtime: ToolPkgBridgeRuntime) {
-        let manager = runtime.package_manager();
-        manager.addToolPkgRuntimeChangeListener(std::sync::Arc::new(move |activeContainers| {
-            ToolPkgAppLifecycleHookBridge::syncAndReplayToolPkgRegistrations(
-                &runtime,
-                activeContainers,
-            );
-        }));
-    }
-
     /// Synchronizes app lifecycle hooks and replays application events to newly added hooks.
     #[allow(non_snake_case)]
     pub fn syncAndReplayToolPkgRegistrations(
         runtime: &ToolPkgBridgeRuntime,
-        activeContainers: Vec<ToolPkgContainerRuntime>,
+        activeContainers: &[ToolPkgContainerRuntime],
     ) {
         let previousHooks = APP_LIFECYCLE_HOOKS
             .get_or_init(|| Mutex::new(Vec::new()))
@@ -160,7 +149,7 @@ fn runAppLifecycleHook(
                 let hook = &hook;
                 let eventName = &eventName;
                 let manager = runtime.package_manager();
-                ChainLogger::info(
+                ChainLogger::verbose_with_level(
                     PLUGIN_CHAIN,
                     "plugin.toolpkg.app_lifecycle.run.start",
                     &[
@@ -169,6 +158,7 @@ fn runAppLifecycleHook(
                         ("hookId", hook.hookId.clone()),
                         ("function", hook.functionName.clone()),
                     ],
+                    operit_util::AppLogger::VERBOSE_LEVEL_3,
                 );
                 match manager
                     .runToolPkgMainHook(
@@ -185,7 +175,7 @@ fn runAppLifecycleHook(
                     )
                     .await
                 {
-                    Ok(_) => ChainLogger::info(
+                    Ok(_) => ChainLogger::verbose_with_level(
                         PLUGIN_CHAIN,
                         "plugin.toolpkg.app_lifecycle.run.done",
                         &[
@@ -193,6 +183,7 @@ fn runAppLifecycleHook(
                             ("package", hook.containerPackageName.clone()),
                             ("hookId", hook.hookId.clone()),
                         ],
+                        operit_util::AppLogger::VERBOSE_LEVEL_3,
                     ),
                     Err(error) => ChainLogger::error(
                         PLUGIN_CHAIN,

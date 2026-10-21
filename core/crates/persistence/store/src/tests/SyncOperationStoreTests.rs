@@ -217,6 +217,51 @@ fn domain_reads_reuse_logs_and_observe_local_remote_and_unobserved_appends() {
     assert!(shared.operationsSince(&SyncClock::empty(), &domains, usize::MAX).unwrap().is_empty());
 }
 
+/// Acknowledging a control operation must not hide business operations that
+/// share the same origin and straddle its sequence.
+#[test]
+fn network_control_acknowledgement_preserves_business_sequences() {
+    use crate::NetworkControlStore::NETWORK_CONTROL_SYNC_DOMAIN;
+    let storage = Arc::new(MemoryStorageHost::default());
+    let store = SyncOperationStore::new(storage, "control-clock-test");
+    let domains = vec![
+        "chat".to_string(),
+        NETWORK_CONTROL_SYNC_DOMAIN.to_string(),
+    ];
+    let earlier = operationFromOrigin("peer", 5, "message", "earlier", "upsert", json!({}));
+    let mut control = operationFromOrigin("peer", 6, "command", "policy", "apply", json!({}));
+    control.domain = NETWORK_CONTROL_SYNC_DOMAIN.to_string();
+    let later = operationFromOrigin("peer", 7, "message", "later", "upsert", json!({}));
+    for operation in [&earlier, &control, &later] {
+        store.appendUnobservedOperation(operation).unwrap();
+    }
+    store.observeNetworkControlOperation(&control).unwrap();
+    // The acknowledged control page no longer exports, while both business
+    // operations on either side of its sequence still do.
+    let clock = store.localClock().unwrap();
+    let pending = store
+        .operationsSince(&clock, &domains, usize::MAX)
+        .unwrap();
+    assert_eq!(sequences(&pending), vec![5, 7]);
+    store.observeOperation(&earlier).unwrap();
+    let clock = store.localClock().unwrap();
+    let pending = store
+        .operationsSince(&clock, &domains, usize::MAX)
+        .unwrap();
+    assert_eq!(pending, vec![later.clone()]);
+    // Replaying the same control page stays idempotent.
+    store.observeNetworkControlOperation(&control).unwrap();
+    let clock = store.localClock().unwrap();
+    assert_eq!(
+        store
+            .operationsSince(&clock, &domains, usize::MAX)
+            .unwrap(),
+        vec![later]
+    );
+    // The acknowledgement is restricted to the control domain.
+    assert!(store.observeNetworkControlOperation(&earlier).is_err());
+}
+
 /// Verifies cached policy reads immediately apply revocation and match a fresh replay.
 #[test]
 fn policy_cache_observes_remote_revocation_and_matches_fresh_replay() {
@@ -229,7 +274,7 @@ fn policy_cache_observes_remote_revocation_and_matches_fresh_replay() {
     writer.setIdentity(NetworkControlIdentityAssignment {
         nodeId: "peer".into(), roleId: "user".into(),
     }).unwrap();
-    assert!(reader.nodeHasCapability("peer", "chat.read", None).unwrap());
+    assert!(reader.nodeHasCapability("peer", "runtime.execute", None).unwrap());
     assert!(!reader.nodeIsDisconnected("peer").unwrap());
     writer.clearIdentity("peer".into()).unwrap();
     // Clearing resets to the default user identity: a member never becomes
@@ -243,7 +288,7 @@ fn policy_cache_observes_remote_revocation_and_matches_fresh_replay() {
             .map(String::as_str),
         Some("user")
     );
-    assert!(reader.nodeHasCapability("peer", "chat.read", None).unwrap());
+    assert!(reader.nodeHasCapability("peer", "runtime.execute", None).unwrap());
     writer.disconnectNode("peer".into()).unwrap();
     assert!(reader.nodeIsDisconnected("peer").unwrap());
     assert_eq!(reader.currentState().unwrap(), writer.currentState().unwrap());
@@ -261,11 +306,11 @@ fn clearing_identity_resets_to_default_user() {
     let store = NetworkControlStore::new(storage.clone()).unwrap();
     store.bootstrapCurrentSpace().unwrap();
     store.admitMember("peer".into()).unwrap();
-    // The relay role has no chat.read, so the reset below is observable.
+    // The relay role has no runtime.execute, so the reset below is observable.
     store.setIdentity(NetworkControlIdentityAssignment {
         nodeId: "peer".into(), roleId: "relay".into(),
     }).unwrap();
-    assert!(!store.nodeHasCapability("peer", "chat.read", None).unwrap());
+    assert!(!store.nodeHasCapability("peer", "runtime.execute", None).unwrap());
     store.clearIdentity("peer".into()).unwrap();
     let state = store.currentState().unwrap();
     assert_eq!(
@@ -273,10 +318,203 @@ fn clearing_identity_resets_to_default_user() {
         Some("user")
     );
     assert!(state.memberNodeIds.contains("peer"));
-    assert!(store.nodeHasCapability("peer", "chat.read", None).unwrap());
+    assert!(store.nodeHasCapability("peer", "runtime.execute", None).unwrap());
     // Replaying the same log into a fresh instance converges identically.
     let replay = NetworkControlStore::new(storage).unwrap();
     assert_eq!(replay.currentState().unwrap(), state);
+}
+
+/// One generic admission persists mixed identities and remains stable across review retries and replay.
+#[test]
+fn space_admission_preserves_identity_map_through_retry_and_replay() {
+    use crate::NetworkControlStore::{NetworkControlCommand, NetworkControlCommandRecord, NetworkControlRole, NetworkControlStore};
+    let storage = Arc::new(MemoryStorageHost::default());
+    let store = NetworkControlStore::new(storage.clone()).unwrap();
+    let bootstrap = store.bootstrapCurrentSpace().unwrap();
+    let admin = bootstrap.memberNodeIds.iter().next().unwrap().clone();
+    store.defineRole(NetworkControlRole {
+        roleId: "display".into(), displayName: "Display".into(),
+        capabilities: BTreeSet::from(["network.devices.view".into()]),
+    }).unwrap();
+    let identities = BTreeMap::from([
+        ("phone".into(), "user".into()),
+        ("esp".into(), "edge".into()),
+        ("bridge".into(), "relay".into()),
+        ("screen".into(), "display".into()),
+        // Overlap with the destination must preserve its existing administrator.
+        (admin.clone(), "user".into()),
+    ]);
+    let operation = store.admitSpaceForReview("source-space".into(), identities.clone(), "mixed").unwrap();
+    let record: NetworkControlCommandRecord = serde_json::from_value(operation.payload.clone()).unwrap();
+    assert_eq!(record.command, NetworkControlCommand::AdmitSpace {
+        sourceSpaceId: "source-space".into(), identities: identities.clone(),
+    });
+    let encoded = &operation.payload["command"]["admit_space"];
+    assert_eq!(encoded["identities"], serde_json::to_value(&identities).unwrap());
+    assert!(encoded.get("nodeIds").is_none());
+    assert!(encoded.get("edgeNodeIds").is_none());
+    let operations = store.currentSpaceOperations().unwrap();
+    assert_eq!(store.admitSpaceForReview("source-space".into(), identities.clone(), "mixed").unwrap(), operation);
+    let mut changed = identities.clone();
+    changed.insert("esp".into(), "relay".into());
+    assert!(store.admitSpaceForReview("source-space".into(), changed, "mixed").is_err());
+    assert_eq!(store.currentSpaceOperations().unwrap(), operations);
+    let state = store.currentState().unwrap();
+    for (node, identity) in &identities {
+        assert!(state.memberNodeIds.contains(node));
+        assert_eq!(state.deviceIdentityIds[node], if node == &admin { "admin" } else { identity });
+    }
+    assert_eq!(store.validateSpacePolicy(&state.spaceId, &operations).unwrap(), state);
+    store.validateSpaceAdmission(&state.spaceId, "source-space", &identities.keys().cloned().collect(), &operations).unwrap();
+    assert_eq!(NetworkControlStore::new(storage).unwrap().currentState().unwrap(), state);
+}
+
+/// Upgrade an existing join-only reviewer's log, then persist a new admission and reopen both.
+#[test]
+fn legacy_space_admission_survives_upgrade_without_rewriting_history() {
+    use crate::NetworkControlStore::{NetworkControlCommandRecord, NetworkControlIdentityAssignment, NetworkControlRole, NetworkControlStore};
+    let storage = Arc::new(MemoryStorageHost::default());
+    let store = NetworkControlStore::new(storage.clone()).unwrap();
+    let space = store.bootstrapCurrentSpace().unwrap();
+    store.admitMember("zz-reviewer".into()).unwrap();
+    store.defineRole(NetworkControlRole {
+        roleId: "reviewer".into(), displayName: "Reviewer".into(),
+        capabilities: BTreeSet::from(["network.members.join".into(), "network.approval".into()]),
+    }).unwrap();
+    let mut legacy = store.setIdentity(NetworkControlIdentityAssignment {
+        nodeId: "zz-reviewer".into(), roleId: "reviewer".into(),
+    }).unwrap();
+    legacy.opId = "zz-reviewer:1".into();
+    legacy.originDeviceId = "zz-reviewer".into();
+    legacy.sequence = 1;
+    legacy.entityId = "old-admission".into();
+    legacy.payload = json!({
+        "commandId": legacy.entityId, "spaceId": space.spaceId, "issuerNodeId": "zz-reviewer",
+        "command": {"admit_space": {"sourceSpaceId": "old-space", "nodeIds": ["old-phone"]}},
+    });
+    // Exercise the peer projection boundary with the reviewer's original join-only authority.
+    store.projectPeerControlOperations("zz-reviewer", &[legacy.clone()]).unwrap();
+    drop(store);
+    // Persist the exact pre-upgrade wire record, including its immutable operation ID and payload.
+    let journal = SyncOperationStore::new(storage.clone(), operit_util::RuntimeStorageLayout::RUNTIME_SYNC_DIR_PATH);
+    journal.appendUnobservedOperation(&legacy).unwrap();
+    let upgraded = NetworkControlStore::new(storage.clone()).unwrap();
+    assert_eq!(upgraded.currentState().unwrap().deviceIdentityIds["old-phone"], "user");
+    let operations = upgraded.currentSpaceOperations().unwrap();
+    upgraded.validateSpaceAdmission(&space.spaceId, "old-space", &BTreeSet::from(["old-phone".into()]), &operations).unwrap();
+    // The same reviewer must not bypass the new identity-assignment checks by using the new format.
+    let mut unauthorized = legacy.clone();
+    unauthorized.opId = "zz-reviewer:2".into();
+    unauthorized.sequence = 2;
+    unauthorized.entityId = "new-unauthorized".into();
+    unauthorized.payload["commandId"] = json!(unauthorized.entityId);
+    unauthorized.payload["command"]["admit_space"] = json!({
+        "sourceSpaceId": "new-space", "identities": {"unauthorized-phone": "user"},
+    });
+    let mut policy = operations.clone();
+    policy.push(unauthorized);
+    assert!(!upgraded.validateSpacePolicy(&space.spaceId, &policy).unwrap().memberNodeIds.contains("unauthorized-phone"));
+    let new = upgraded.admitSpace("new-space".into(), BTreeMap::from([("new-esp".into(), "edge".into())])).unwrap();
+    assert!(new.payload["command"]["admit_space"].get("nodeIds").is_none());
+    let state = upgraded.currentState().unwrap();
+    assert_eq!(state.deviceIdentityIds["new-esp"], "edge");
+    drop(upgraded);
+    let reopened = NetworkControlStore::new(storage).unwrap();
+    assert_eq!(reopened.currentState().unwrap(), state);
+    let operations = reopened.currentSpaceOperations().unwrap();
+    assert_eq!(operations.iter().find(|op| op.opId == legacy.opId), Some(&legacy));
+    // Mixed or malformed formats must not activate the legacy authorization path.
+    for malformed in [
+        json!({"sourceSpaceId":"old-space", "nodeIds":["old-phone"], "identities":{"old-phone":"admin"}}),
+        json!({"sourceSpaceId":"old-space", "nodeIds":{"old-phone":"admin"}}),
+        json!({"sourceSpaceId":"old-space", "identities":["old-phone"]}),
+    ] {
+        let mut record = legacy.payload.clone();
+        record["command"]["admit_space"] = malformed;
+        assert!(serde_json::from_value::<NetworkControlCommandRecord>(record).is_err());
+    }
+}
+
+/// Invalid assignments must not persist an operation or partially admit a valid prefix.
+#[test]
+fn space_admission_rejects_invalid_identity_maps_without_writes() {
+    use crate::NetworkControlStore::NetworkControlStore;
+    let storage = Arc::new(MemoryStorageHost::default());
+    let store = NetworkControlStore::new(storage.clone()).unwrap();
+    store.bootstrapCurrentSpace().unwrap();
+    let before = store.currentState().unwrap();
+    let operations = store.currentSpaceOperations().unwrap();
+    let writes = storage.writeCount();
+    for identity in ["unknown", ""] {
+        assert!(store.admitSpace("source-space".into(), BTreeMap::from([
+            ("a-valid".into(), "edge".into()), ("z-invalid".into(), identity.into()),
+        ])).is_err());
+    }
+    assert!(store.admitSpace("source-space".into(), BTreeMap::new()).is_err());
+    assert!(store.admitSpace("source-space".into(), BTreeMap::from([
+        ("".into(), "edge".into()),
+    ])).is_err());
+    assert_eq!(store.currentState().unwrap(), before);
+    assert_eq!(store.currentSpaceOperations().unwrap(), operations);
+    assert_eq!(storage.writeCount(), writes);
+}
+
+/// A reviewer cannot use the admission map to grant capabilities it does not hold.
+#[test]
+fn space_admission_requires_identity_assignment_authority() {
+    use crate::NetworkControlStore::{NetworkControlIdentityAssignment, NetworkControlRole, NetworkControlStore};
+    let storage = Arc::new(MemoryStorageHost::default());
+    let store = NetworkControlStore::new(storage.clone()).unwrap();
+    let bootstrap = store.bootstrapCurrentSpace().unwrap();
+    let local = bootstrap.memberNodeIds.iter().next().unwrap().clone();
+    store.admitMember("backup-admin".into()).unwrap();
+    store.setIdentity(NetworkControlIdentityAssignment { nodeId: "backup-admin".into(), roleId: "admin".into() }).unwrap();
+    store.defineRole(NetworkControlRole {
+        roleId: "reviewer".into(), displayName: "Reviewer".into(),
+        capabilities: BTreeSet::from([
+            "network.members.join".into(), "network.identity.assign".into(),
+            "network.devices.view".into(), "network.approval".into(),
+        ]),
+    }).unwrap();
+    store.setIdentity(NetworkControlIdentityAssignment { nodeId: local, roleId: "reviewer".into() }).unwrap();
+    let before = store.currentState().unwrap();
+    let operations = store.currentSpaceOperations().unwrap();
+    let writes = storage.writeCount();
+    assert!(store.admitSpace("source-space".into(), BTreeMap::from([
+        ("new-admin".into(), "admin".into()),
+    ])).unwrap_err().contains("lacks capability"));
+    assert_eq!(store.currentState().unwrap(), before);
+    assert_eq!(store.currentSpaceOperations().unwrap(), operations);
+    assert_eq!(storage.writeCount(), writes);
+}
+
+/// Built-in identities describe node capabilities; removed roles cannot be assigned.
+#[test]
+fn builtin_identities_expose_only_current_node_capabilities() {
+    use crate::NetworkControlStore::{NetworkControlIdentityAssignment, NetworkControlRole, NetworkControlStore};
+    let store = NetworkControlStore::new(Arc::new(MemoryStorageHost::default())).unwrap();
+    store.bootstrapCurrentSpace().unwrap();
+    store.admitMember("peer".into()).unwrap();
+    let state = store.currentState().unwrap();
+    assert_eq!(state.roles.keys().map(String::as_str).collect::<Vec<_>>(),
+        vec!["admin", "edge", "relay", "user"]);
+    for (identity, relay, execute, storage) in [("relay", true, false, true), ("edge", false, true, false), ("user", true, true, true)] {
+        store.setIdentity(NetworkControlIdentityAssignment { nodeId: "peer".into(), roleId: identity.into() }).unwrap();
+        assert!(store.nodeHasCapability("peer", "network.devices.view", None).unwrap());
+        assert_eq!(store.nodeHasCapability("peer", "network.relay", None).unwrap(), relay);
+        assert_eq!(store.nodeHasCapability("peer", "runtime.execute", None).unwrap(), execute);
+        assert_eq!(store.nodeHasCapability("peer", "storage.provide", None).unwrap(), storage);
+        assert!(!store.nodeHasCapability("peer", "network.audit.read", None).unwrap());
+    }
+    for identity in ["auditor", "runner", "storage"] {
+        assert!(store.setIdentity(NetworkControlIdentityAssignment { nodeId: "peer".into(), roleId: identity.into() }).is_err());
+    }
+    for capability in ["chat.read", "chat.write"] {
+        assert!(store.defineRole(NetworkControlRole { roleId: "retired-chat-role".into(),
+            displayName: "Retired chat role".into(),
+            capabilities: BTreeSet::from([capability.into()]),
+        }).is_err());
+    }
 }
 
 /// Measures warm policy queries without rereading or decoding unrelated chat history.
@@ -830,8 +1068,9 @@ fn preferenceOperation(origin: &str, sequence: i64, path: Value) -> SyncOperatio
     op
 }
 
+/// Keeps earlier entity versions needed to reconstruct durable identity equivalences.
 #[test]
-fn compact_preferences_discards_descendants_superseded_by_parent_replacement() {
+fn compact_preferences_preserves_identity_replay_history() {
     let parent =
         json!([{"kind": "field", "value": "models"}, {"kind": "item", "value": "old-model"}]);
     let child = json!([{"kind": "field", "value": "models"}, {"kind": "item", "value": "old-model"}, {"kind": "field", "value": "capabilitiesOverride"}]);
@@ -843,9 +1082,10 @@ fn compact_preferences_discards_descendants_superseded_by_parent_replacement() {
         preferenceOperation("android", 4, parent),
         preferenceOperation("android", 5, child),
     ]);
-    assert_eq!(sequences(&compacted), vec![3, 4, 5]);
+    assert_eq!(sequences(&compacted), vec![1, 2, 3, 4, 5]);
 }
 
+/// Retains independent origin histories and their complete chronological replacements.
 #[test]
 fn compact_preferences_preserves_other_origins_and_edits_after_entry_replacement() {
     let child = json!([{"kind": "field", "value": "apiKey"}]);
@@ -860,8 +1100,103 @@ fn compact_preferences_preserves_other_origins_and_edits_after_entry_replacement
             .iter()
             .map(|op| (op.originDeviceId.as_str(), op.sequence))
             .collect::<Vec<_>>(),
-        vec![("windows", 2), ("android", 3), ("android", 4)]
+        vec![
+            ("android", 1),
+            ("windows", 2),
+            ("android", 3),
+            ("android", 4)
+        ]
     );
+}
+
+/// Removes legacy preference history once a later native migration snapshot
+/// covers the same keys, keeping paged synchronization applicable to migrated peers.
+#[test]
+fn compact_preferences_drops_legacy_history_covered_by_native_migration() {
+    let path = "runtime/config/preferences/user_preferences.preferences.json";
+    let mut legacy = preferenceOperation("device-a", 1, json!([]));
+    legacy.payload = json!({
+        "storagePath": path,
+        "key": "theme_mode",
+        "value": "dark",
+        "encrypted": false,
+    });
+    let native = SyncOperation {
+        opId: "device-a:2".into(),
+        originDeviceId: "device-a".into(),
+        sequence: 2,
+        domain: "preferences".into(),
+        entityType: "user_preferences".into(),
+        entityId: "migration".into(),
+        operation: "transaction".into(),
+        semantics: SyncOperationSemantics::Transaction,
+        payload: json!({
+            "storagePath": path,
+            "encrypted": false,
+            "formatVersion": 2,
+            "schemaVersion": 3,
+            "migrationSnapshot": true,
+            "entries": [{"key": "theme_mode", "operation": "set", "value": "light"}],
+        }),
+        createdAt: 2,
+        schemaVersion: 3,
+    };
+
+    let compacted = compactSyncOperations(vec![legacy, native.clone()]);
+    assert_eq!(compacted, vec![native]);
+}
+
+/// Does not treat an ordinary native edit as an old migration boundary when
+/// another legacy key still needs to be covered by the later full snapshot.
+#[test]
+fn compact_preferences_waits_for_unmarked_full_migration_snapshot() {
+    let path = "runtime/config/preferences/user_preferences.preferences.json";
+    let mut legacyTheme = preferenceOperation("device-a", 1, json!([]));
+    legacyTheme.payload = json!({
+        "storagePath": path,
+        "key": "theme_mode",
+        "value": "dark",
+        "encrypted": false,
+    });
+    let mut legacyFont = preferenceOperation("device-a", 2, json!([]));
+    legacyFont.payload = json!({
+        "storagePath": path,
+        "key": "font_type",
+        "value": "system",
+        "encrypted": false,
+    });
+
+    let mut ordinaryNativeEdit = preferenceOperation("device-a", 3, json!([]));
+    ordinaryNativeEdit.payload = json!({
+        "storagePath": path,
+        "key": "theme_mode",
+        "value": "light",
+        "encrypted": false,
+        "formatVersion": 2,
+        "schemaVersion": 2,
+    });
+
+    let mut migration = preferenceOperation("device-a", 4, json!([]));
+    migration.operation = "transaction".into();
+    migration.semantics = SyncOperationSemantics::Transaction;
+    migration.payload = json!({
+        "storagePath": path,
+        "encrypted": false,
+        "formatVersion": 2,
+        "schemaVersion": 2,
+        "entries": [
+            {"key": "theme_mode", "operation": "set", "value": "light"},
+            {"key": "font_type", "operation": "set", "value": "system"},
+        ],
+    });
+
+    let compacted = compactSyncOperations(vec![
+        legacyTheme,
+        legacyFont,
+        ordinaryNativeEdit.clone(),
+        migration.clone(),
+    ]);
+    assert_eq!(compacted, vec![ordinaryNativeEdit, migration]);
 }
 
 
@@ -989,4 +1324,329 @@ fn quarantine_moves_damaged_lines_to_a_reversible_sidecar() {
     // Quarantining offsets that no longer match any line is a no-op.
     let empty = store.quarantineOperationLines("device-a", &[999_999]).unwrap();
     assert!(empty.is_empty());
+}
+
+/// Independent devices sharing a relative sync root must never deduplicate
+/// each other's operations, including when they initialize in the same tick.
+#[test]
+fn sync_origins_are_unique_and_remain_stable_after_reopening() {
+    let mut identities = BTreeSet::new();
+    for _ in 0..32 {
+        let host = Arc::new(MemoryStorageHost::default());
+        let store = SyncOperationStore::new(host.clone(), "runtime/sync");
+        let identity = store.localDeviceId().unwrap();
+        assert!(
+            identities.insert(identity.clone()),
+            "two devices share an operation origin"
+        );
+        assert_eq!(
+            SyncOperationStore::new(Arc::new((*host).clone()), "runtime/sync")
+                .localDeviceId()
+                .unwrap(),
+            identity
+        );
+    }
+    let host = Arc::new(MemoryStorageHost::default());
+    host.writeBytes("runtime/sync/local_device_id", b"existing-origin")
+        .unwrap();
+    assert_eq!(
+        SyncOperationStore::new(host, "runtime/sync")
+            .localDeviceId()
+            .unwrap(),
+        "existing-origin"
+    );
+}
+
+/// Merges exact intervals without claiming missing predecessors or overflowing their bounds.
+#[test]
+fn receipt_ranges_preserve_gaps_and_merge_adjacent_intervals() {
+    let mut receipt = SyncReceipt::default();
+    receipt.observeRange("device-a", 102, 104);
+    receipt.observeRange("device-a", 1, 100);
+    assert_eq!(receipt.sequenceFor("device-a"), 100);
+    assert!(!receipt.containsSequence("device-a", 101));
+    assert!(receipt.containsSequence("device-a", 103));
+    receipt.observe("device-a", 101);
+    assert_eq!(receipt.ranges["device-a"], vec![[1, 104]]);
+    receipt.observe("device-a", i64::MAX);
+    receipt.observe("device-a", i64::MAX - 1);
+    assert_eq!(
+        receipt.ranges["device-a"],
+        vec![[1, 104], [i64::MAX - 1, i64::MAX]]
+    );
+    receipt.validate().unwrap();
+    receipt.ranges.insert("invalid".into(), vec![[4, 3]]);
+    assert!(receipt.validate().is_err());
+}
+
+/// Keeps failed work durable while later completed work retains its receipt after native compaction.
+#[test]
+fn received_work_survives_restart_and_completion_keeps_sparse_receipts() {
+    let host = Arc::new(MemoryStorageHost::default());
+    let store = SyncOperationStore::new(host.clone(), "receive-test");
+    let earlier = operation(
+        101,
+        "message",
+        "first",
+        "upsert",
+        SyncOperationSemantics::EntityState,
+        json!(1),
+    );
+    let later = operation(
+        102,
+        "message",
+        "second",
+        "upsert",
+        SyncOperationSemantics::EntityState,
+        json!(2),
+    );
+    store
+        .receiveOperations(&[earlier.clone(), later.clone()])
+        .unwrap();
+    assert!(store.preferenceHistory().unwrap().is_empty());
+    assert!(
+        store
+            .operationsSince(&SyncClock::empty(), &[], 10)
+            .unwrap()
+            .is_empty()
+    );
+    store
+        .completeOperations(std::slice::from_ref(&later))
+        .unwrap();
+    // A new host identity bypasses the process-local cache while preserving its files.
+    let reopened = SyncOperationStore::new(Arc::new((*host).clone()), "receive-test");
+    assert_eq!(reopened.pendingOperations().unwrap(), vec![earlier.clone()]);
+    let receipt = reopened.receipt().unwrap();
+    assert!(receipt.containsSequence("device-a", 101));
+    assert!(receipt.containsSequence("device-a", 102));
+    assert!(!receipt.containsSequence("device-a", 100));
+    assert_eq!(receipt.sequenceFor("device-a"), 0);
+    reopened.receiveOperations(&[later]).unwrap();
+    assert_eq!(reopened.pendingOperations().unwrap(), vec![earlier.clone()]);
+    reopened.completeOperations(&[earlier]).unwrap();
+    assert!(reopened.pendingOperations().unwrap().is_empty());
+    assert_eq!(reopened.receipt().unwrap(), receipt);
+}
+
+/// Requests an unseen older sequence even after a later sequence advanced the local clock.
+#[test]
+fn sparse_receipt_exports_missing_predecessor_before_page_limit() {
+    let host = Arc::new(MemoryStorageHost::default());
+    let store = SyncOperationStore::new(host, "sparse-export");
+    let earlier = operation(
+        101,
+        "message",
+        "first",
+        "upsert",
+        SyncOperationSemantics::EntityState,
+        json!(1),
+    );
+    let later = operation(
+        102,
+        "message",
+        "second",
+        "upsert",
+        SyncOperationSemantics::EntityState,
+        json!(2),
+    );
+    store.appendOperation(&later).unwrap();
+    store.appendOperation(&earlier).unwrap();
+    assert_eq!(store.localClock().unwrap().sequenceFor("device-a"), 102);
+    let mut receipt = SyncReceipt::default();
+    receipt.observe("device-a", 102);
+    for domains in [vec![], vec!["chat".to_owned()]] {
+        assert_eq!(
+            store.operationsSince(&receipt, &domains, 1).unwrap(),
+            vec![earlier.clone()]
+        );
+    }
+}
+
+/// Combines independent control acknowledgements with sparse receipts and out-of-order journal offsets.
+#[test]
+fn control_acknowledgements_and_sparse_receipts_share_export_filtering() {
+    let host = Arc::new(MemoryStorageHost::default());
+    let store = SyncOperationStore::new(host, "mixed-control-receipt-export");
+    let earlier = operation(
+        101,
+        "message",
+        "earlier",
+        "upsert",
+        SyncOperationSemantics::EntityState,
+        json!(1),
+    );
+    let mut control = operation(
+        102,
+        "command",
+        "policy",
+        "apply",
+        SyncOperationSemantics::EntityState,
+        json!(2),
+    );
+    control.domain = NETWORK_CONTROL_SYNC_DOMAIN.to_owned();
+    let later = operation(
+        103,
+        "message",
+        "later",
+        "upsert",
+        SyncOperationSemantics::EntityState,
+        json!(3),
+    );
+    for entry in [&later, &earlier, &control] {
+        store.appendUnobservedOperation(entry).unwrap();
+    }
+    for domains in [
+        vec![],
+        vec!["chat".to_owned(), NETWORK_CONTROL_SYNC_DOMAIN.to_owned()],
+    ] {
+        let mut receipt = SyncReceipt::default();
+        receipt.observeRange(&networkControlClockKey("device-a"), 1, 102);
+        assert_eq!(
+            store
+                .operationsSince(&receipt, &domains, usize::MAX)
+                .unwrap(),
+            vec![earlier.clone(), later.clone()]
+        );
+        let mut sparse = receipt.clone();
+        sparse.observe("device-a", 103);
+        assert_eq!(
+            store.operationsSince(&sparse, &domains, 1).unwrap(),
+            vec![earlier.clone()]
+        );
+        receipt.observeRange("device-a", 1, 101);
+        assert_eq!(
+            store.operationsSince(&receipt, &domains, 1).unwrap(),
+            vec![later.clone()]
+        );
+    }
+}
+
+/// Rejects conflicting immutable deliveries atomically and never acknowledges a partial receive batch.
+#[test]
+fn conflicting_received_operation_does_not_commit_other_batch_entries() {
+    let host = Arc::new(MemoryStorageHost::default());
+    let store = SyncOperationStore::new(host, "conflicting-receive");
+    let first = operation(
+        1,
+        "message",
+        "first",
+        "upsert",
+        SyncOperationSemantics::EntityState,
+        json!(1),
+    );
+    let second = operation(
+        2,
+        "message",
+        "second",
+        "upsert",
+        SyncOperationSemantics::EntityState,
+        json!(2),
+    );
+    store
+        .receiveOperations(std::slice::from_ref(&first))
+        .unwrap();
+    let mut conflicting = first.clone();
+    conflicting.payload = json!("changed");
+    assert!(store.receiveOperations(&[second, conflicting]).is_err());
+    assert_eq!(store.pendingOperations().unwrap(), vec![first]);
+    assert!(!store.receipt().unwrap().containsSequence("device-a", 2));
+}
+
+/// Uses the existing encrypted preference encoding for durable receive intent.
+#[test]
+fn pending_preferences_are_encrypted_at_rest() {
+    let host = Arc::new(MemoryStorageHost::default());
+    let store = SyncOperationStore::new(host.clone(), "encrypted-receive");
+    let mut incoming = operation(
+        1,
+        "entry",
+        "secret",
+        "set",
+        SyncOperationSemantics::EntityState,
+        json!({"storagePath":"runtime/config/preferences/secret.preferences.json", "encrypted":true, "key":"token", "value":"pending-secret-token"}),
+    );
+    incoming.domain = "preferences".into();
+    store
+        .receiveOperations(std::slice::from_ref(&incoming))
+        .unwrap();
+    let bytes = host
+        .readBytes("encrypted-receive/receive_state.json")
+        .unwrap();
+    assert!(
+        !String::from_utf8(bytes)
+            .unwrap()
+            .contains("pending-secret-token")
+    );
+    let reopened = SyncOperationStore::new(Arc::new((*host).clone()), "encrypted-receive");
+    assert_eq!(reopened.pendingOperations().unwrap(), vec![incoming]);
+}
+
+/// Retired history cannot consume a page and hide later theme and role preferences.
+#[test]
+fn retained_preferences_advance_past_retired_history_with_count_and_byte_limits() {
+    let host = Arc::new(MemoryStorageHost::default());
+    let store = SyncOperationStore::new(host, "retained-preference-export");
+    let retiredPath = "runtime/config/preferences/character_cards.preferences.json";
+    let mut history = (1..=520)
+        .map(|sequence| {
+            let mut entry = operation(
+                sequence,
+                "entry",
+                &format!("retired-{sequence}"),
+                "set",
+                SyncOperationSemantics::EntityState,
+                json!({
+                    "storagePath": retiredPath, "formatVersion": 2,
+                    "key": format!("record_{sequence}"), "value": "retired",
+                }),
+            );
+            entry.domain = "preferences".into();
+            entry
+        })
+        .collect::<Vec<_>>();
+    let mut theme = operation(
+        521,
+        "entry",
+        "saved-theme",
+        "set",
+        SyncOperationSemantics::EntityState,
+        json!({
+            "storagePath": "runtime/config/preferences/user_preferences.preferences.json",
+            "formatVersion": 2, "key": "theme_config_saved", "value": {"id":"saved"},
+        }),
+    );
+    theme.domain = "preferences".into();
+    let mut card = theme.clone();
+    card.opId = "device-a:522".into();
+    card.sequence = 522;
+    card.createdAt = 522;
+    card.entityId = "saved-card".into();
+    card.payload = json!({
+        "storagePath": "runtime/plugin_data/space/com.operit.character_cards/cards.preferences.json",
+        "formatVersion": 2, "key": "record_saved", "value": {"id":"saved"},
+    });
+    history.extend([theme.clone(), card.clone()]);
+    store.appendOperations(&history).unwrap();
+    let byteBudget = serde_json::to_vec(&theme).unwrap().len();
+    for domains in [vec![], vec!["preferences".to_owned()]] {
+        for (limit, maxBytes) in [(1, usize::MAX), (usize::MAX, byteBudget)] {
+            let mut receipt = SyncReceipt::default();
+            for expected in [&theme, &card] {
+                let page = store
+                    .operationsSinceWithBudget(&receipt, &domains, limit, maxBytes, |operation| {
+                        operation.payload["storagePath"] != retiredPath
+                    })
+                    .unwrap();
+                assert_eq!(page, vec![expected.clone()]);
+                receipt.observe(&expected.originDeviceId, expected.sequence);
+            }
+            let page = store
+                .operationsSinceWithBudget(&receipt, &domains, limit, maxBytes, |operation| {
+                    operation.payload["storagePath"] != retiredPath
+                })
+                .unwrap();
+            assert!(page.is_empty());
+            assert!(!receipt.containsSequence("device-a", 1));
+        }
+    }
 }

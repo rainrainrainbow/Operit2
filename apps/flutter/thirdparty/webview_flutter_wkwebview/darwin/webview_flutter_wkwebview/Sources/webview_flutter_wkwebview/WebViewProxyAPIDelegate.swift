@@ -4,6 +4,10 @@
 
 import WebKit
 
+#if os(macOS)
+  import AppKit
+#endif
+
 class WebViewImpl: WKWebView {
   let api: PigeonApiProtocolWKWebView
   unowned let registrar: ProxyAPIRegistrar
@@ -16,6 +20,11 @@ class WebViewImpl: WKWebView {
     self.registrar = registrar
     configuration.setURLSchemeHandler(registrar.localResources, forURLScheme: "operit-vfs")
     super.init(frame: frame, configuration: configuration)
+    #if os(macOS)
+      // Configure the first native frame synchronously, before Dart's background
+      // method-channel request can arrive or the platform view can be mounted.
+      operitSetBackgroundColor(.clear)
+    #endif
     WebViewTheme.register(self)
     #if os(iOS)
       scrollView.contentInsetAdjustmentBehavior = .never
@@ -309,28 +318,22 @@ class WebViewProxyAPIDelegate: PigeonApiDelegateWKWebView, PigeonApiDelegateUIVi
     completion: @escaping (Result<Any?, Error>) -> Void
   ) {
     pigeonInstance.evaluateJavaScript(javaScriptString) { result, error in
-      if error == nil {
-        if let optionalResult = result as Any?? {
-          switch optionalResult {
-          case .none:
-            completion(.success(nil))
-          case .some(let value):
-            if value is String || value is NSNumber {
-              completion(.success(value))
-            } else {
-              let className = String(describing: value)
-              debugPrint(
-                "Return type of evaluateJavaScript is not directly supported: \(className). Returned description of value."
-              )
-              completion(.success((value as AnyObject).description))
-            }
-          }
-        }
-      } else {
-        let error = PigeonError(
+      if let error = error {
+        completion(.failure(PigeonError(
           code: "FWFEvaluateJavaScriptError", message: "Failed evaluating JavaScript.",
-          details: error! as NSError)
-        completion(.failure(error))
+          details: error as NSError)))
+        return
+      }
+      // Encode the native result so nested arrays, objects and nulls do not
+      // enter Pigeon's proxy-instance codec or get converted to descriptions.
+      do {
+        let data = try JSONSerialization.data(withJSONObject: ["value": result ?? NSNull()])
+        completion(.success(String(decoding: data, as: UTF8.self)))
+      } catch {
+        completion(.failure(PigeonError(
+          code: "FWFUnsupportedJavaScriptResult",
+          message: "The JavaScript result is not JSON-compatible.",
+          details: error.localizedDescription)))
       }
     }
   }
@@ -394,3 +397,20 @@ class WebViewProxyAPIDelegate: PigeonApiDelegateWKWebView, PigeonApiDelegateUIVi
       pigeonApi: getUIViewWKWebViewAPI(pigeonApi), pigeonInstance: pigeonInstance, allow: allow)
   }
 }
+
+#if os(macOS)
+  extension WKWebView {
+    /// Paints the host background without replacing the document's own CSS.
+    func operitSetBackgroundColor(_ color: NSColor) {
+      // underPageBackgroundColor only covers the area beneath the page (e.g.
+      // overscroll). WebKit's default page canvas must also be disabled, or a
+      // transparent background still flashes white before content is painted.
+      // macOS has no public equivalent of UIKit's isOpaque for WKWebView;
+      // WebKit exposes this switch through the drawsBackground KVC key.
+      setValue(false, forKey: "drawsBackground")
+      wantsLayer = true
+      layer?.backgroundColor = color.cgColor
+      underPageBackgroundColor = color
+    }
+  }
+#endif

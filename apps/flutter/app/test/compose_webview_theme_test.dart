@@ -1,13 +1,16 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:webview_all/webview_all.dart';
 import 'package:webview_all_linux/webview_all_linux.dart';
 import 'package:webview_flutter_platform_interface/webview_flutter_platform_interface.dart';
 import 'package:operit2/ui/features/packages/screens/ToolPkgComposeDslWebView.dart';
+import 'package:operit2/ui/features/packages/screens/ToolPkgUiLauncherScreen.dart';
 
-/// Verifies native preference delivery and browser-preserving theme updates.
+/// Verifies native preference, theme, and platform-view visibility behavior.
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
@@ -120,6 +123,143 @@ void main() {
     await tester.pumpAndSettle();
     expect(platform.controller.events.last, 'remove-document-start');
   });
+  testWidgets('DSL action errors do not dispose or reload the mounted WebView', (
+    tester,
+  ) async {
+    final platform = _ThemeTestPlatform();
+    WebViewPlatform.instance = platform;
+    final actions = <Object?>[];
+    const channel = MethodChannel('operit/webview_theme');
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+      channel,
+      (_) async => null,
+    );
+    addTearDown(
+      () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        channel,
+        null,
+      ),
+    );
+    final host = ComposeDslWebViewHostContext(
+      packageName: 'regression',
+      routeInstanceId: 'page',
+      executionContextKey: 'webview-error',
+      dispatchAction: (id, [payload]) async {
+        actions.add(payload);
+        return null;
+      },
+      runtimeOptionsProvider: () => {},
+    );
+    const tree = <String, Object?>{
+      'type': 'WebView',
+      'props': {
+        'url': 'https://example.com',
+        'onLifecycleEvent': {'__actionId': 'lifecycle'},
+      },
+      'children': [],
+    };
+
+    /// Drives actual error presentation without replacing the production WebView widget.
+    Future<void> show(String? error) async {
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: buildComposeDslHostForTest(
+              node: tree,
+              hostContext: host,
+              error: error,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+    }
+
+    await show(null);
+    final browser = tester.element(find.byType(ComposeDslWebView));
+    actions.clear();
+    for (var index = 0; index < 3; index++) {
+      await show('compose action not found: __action_3');
+      expect(find.text('compose action not found: __action_3'), findsOneWidget);
+      expect(tester.element(find.byType(ComposeDslWebView)), same(browser));
+      await show(null);
+      expect(tester.element(find.byType(ComposeDslWebView)), same(browser));
+    }
+    expect(actions, isEmpty);
+    expect(
+      platform.controller.events
+          .where((event) => event == 'load:https://example.com')
+          .length,
+      1,
+    );
+    expect(
+      platform.controller.events,
+      isNot(contains('remove-document-start')),
+    );
+    await tester.pumpWidget(const SizedBox());
+    await tester.pumpAndSettle();
+    expect(platform.controller.events.last, 'remove-document-start');
+    expect(actions, isNotEmpty);
+    expect(tester.takeException(), isNull);
+  });
+
+  // Dialog routes must preserve the platform view and its loaded page on every host.
+  testWidgets(
+    'keeps the WebView mounted and visible beneath dialog routes',
+    (tester) async {
+      final platform = _ThemeTestPlatform();
+      WebViewPlatform.instance = platform;
+      const channel = MethodChannel('operit/webview_theme');
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        channel,
+        (_) async => null,
+      );
+      addTearDown(
+        () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          channel,
+          null,
+        ),
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: ComposeDslWebView(
+            props: const {'url': 'https://example.com'},
+            onAction: (id, [payload]) async => null,
+            hostContext: null,
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      final webView = find.byType(WebViewWidget);
+      expect(webView, findsOneWidget);
+      final element = tester.element(webView);
+      final events = List<String>.of(platform.controller.events);
+      final context = tester.element(find.byType(ComposeDslWebView));
+      unawaited(
+        showDialog<void>(
+          context: context,
+          builder: (_) => const AlertDialog(title: Text('dialog')),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('dialog'), findsOneWidget);
+      expect(webView, findsOneWidget);
+      expect(tester.element(webView), same(element));
+      expect(platform.controller.events, events);
+
+      Navigator.of(context).pop();
+      await tester.pumpAndSettle();
+      expect(webView, findsOneWidget);
+      expect(tester.element(webView), same(element));
+      expect(platform.controller.events, events);
+
+      await tester.pumpWidget(const SizedBox());
+      await tester.pumpAndSettle();
+    },
+    variant: TargetPlatformVariant(TargetPlatform.values.toSet()),
+  );
 }
 
 class _ThemeTestPlatform extends WebViewPlatform {

@@ -12,9 +12,10 @@ use crate::PreferencesEncryption::tests::{
     loadOrCreateWithSecretStoreForTest, ENCRYPTION_HOST_SECRET_KEY_FOR_TEST,
 };
 use crate::SyncOperationStore::{SyncClock, SyncOperationStore};
+use crate::CoreNodeIdentityStore::CoreNodeIdentityStore;
 use operit_util::RuntimeStorageLayout::{
     CONFIG_PREFERENCES_DIR_PATH, GITHUB_AUTH_PREFERENCES_PATH, MODEL_CONFIGS_PREFERENCES_PATH,
-    PREFERENCES_ENCRYPTION_KEY_PATH, RUNTIME_SYNC_DIR_PATH,
+    PREFERENCES_ENCRYPTION_KEY_PATH, RUNTIME_LINK_ACCESS_IDENTITY_PATH, RUNTIME_SYNC_DIR_PATH,
 };
 
 use super::{
@@ -343,7 +344,8 @@ fn preferences_schema_runs_sequential_migrations_atomically() {
             }
             1 => {
                 let first = preferences
-                    .get(&stringPreferencesKey("first"))
+                    .getTyped::<String>(&stringPreferencesKey("first"))
+                    .unwrap()
                     .expect("version-one data");
                 preferences.set(&stringPreferencesKey("second"), format!("{first}-migrated"));
                 Ok(())
@@ -354,18 +356,76 @@ fn preferences_schema_runs_sequential_migrations_atomically() {
     let preferences = store.data().expect("schema migration");
     assert_eq!(
         preferences.get(&stringPreferencesKey("first")),
-        Some(&"created".to_string())
+        Some(&json!("created"))
     );
     assert_eq!(
         preferences.get(&stringPreferencesKey("second")),
-        Some(&"created-migrated".to_string())
+        Some(&json!("created-migrated"))
     );
     assert_eq!(
         preferences.get(&stringPreferencesKey(PREFERENCES_SCHEMA_VERSION_KEY_NAME)),
-        Some(&"2".to_string())
+        Some(&json!(2))
     );
     store.data().expect("current schema read");
     assert_eq!(host.writeCount(), 1);
+}
+
+#[test]
+/// Verifies version-one identity records migrate whether they were stored as
+/// a JSON string or as the object written by an intermediate build.
+fn core_node_identity_migration_accepts_legacy_string_and_object_records() {
+    let fixtures = [
+        (
+            json!("{\"deviceId\":\"core-legacy-string\"}"),
+            "core-legacy-string",
+            Value::Null,
+        ),
+        (
+            json!({
+                "deviceId": "core-legacy-object",
+                "deviceInfo": {
+                    "model": "legacy-model",
+                    "platform": "linux"
+                }
+            }),
+            "core-legacy-object",
+            json!({"model": "legacy-model", "platform": "linux"}),
+        ),
+    ];
+    for (record, expectedNodeId, expectedDeviceInfo) in fixtures {
+        let host = Arc::new(MemoryStorageHost::default());
+        let mut preferences = Preferences::default();
+        preferences.set(
+            &stringPreferencesKey(PREFERENCES_SCHEMA_VERSION_KEY_NAME),
+            "1".to_string(),
+        );
+        preferences.set(&stringPreferencesKey("record"), record);
+        host.writeBytes(
+            RUNTIME_LINK_ACCESS_IDENTITY_PATH,
+            &serde_json::to_vec_pretty(&preferences).expect("identity preferences serialization"),
+        )
+        .expect("identity preferences write");
+
+        let identity = CoreNodeIdentityStore::new(host.clone())
+            .initialize()
+            .expect("legacy identity must migrate");
+        assert_eq!(identity.nodeId, expectedNodeId);
+        let stored: Value = serde_json::from_slice(
+            &host
+                .readBytes(RUNTIME_LINK_ACCESS_IDENTITY_PATH)
+                .expect("migrated identity read"),
+        )
+        .expect("migrated identity JSON");
+        assert_eq!(
+            stored[PREFERENCES_SCHEMA_VERSION_KEY_NAME],
+            json!(2),
+            "migration must advance the schema version"
+        );
+        assert_eq!(stored["record"]["deviceId"], json!(expectedNodeId));
+        if !expectedDeviceInfo.is_null() {
+            assert_eq!(stored["record"]["deviceInfo"], expectedDeviceInfo);
+        }
+    }
 }
 
 #[test]
@@ -509,14 +569,14 @@ fn preference_stores_isolate_shared_paths_by_storage_host() {
             .data()
             .expect("first host preferences read")
             .get(&stringPreferencesKey("access_token")),
-        Some(&"first-host-token".to_string())
+        Some(&json!("first-host-token"))
     );
     assert_eq!(
         secondStore
             .data()
             .expect("second host preferences read")
             .get(&stringPreferencesKey("access_token")),
-        Some(&"second-host-token".to_string())
+        Some(&json!("second-host-token"))
     );
 }
 
@@ -556,15 +616,15 @@ fn encrypted_store_round_trips_without_plaintext_file() {
     let roundTrip = store.data().expect("decrypted store");
     assert_eq!(
         roundTrip.get(&stringPreferencesKey("access_token")),
-        Some(&"secret-token".to_string())
+        Some(&json!("secret-token"))
     );
     assert_eq!(
         roundTrip.get(&stringPreferencesKey("token_type")),
-        Some(&"bearer".to_string())
+        Some(&json!("bearer"))
     );
     assert_eq!(
         roundTrip.get(&stringPreferencesKey("user_info")),
-        Some(&"{\"login\":\"codex\"}".to_string())
+        Some(&json!("{\"login\":\"codex\"}"))
     );
 }
 
@@ -673,14 +733,18 @@ fn encrypted_space_store_records_key_operations_without_plaintext_log() {
     let operations = SyncOperationStore::new(host, RUNTIME_SYNC_DIR_PATH)
         .operationsSince(&SyncClock::empty(), &["preferences".to_string()], 10)
         .expect("decoded operations");
-    assert_eq!(operations.len(), 2);
-    let apiKeyOperation = operations
+    assert_eq!(operations.len(), 1);
+    let transaction = &operations[0];
+    assert_eq!(transaction.operation, "transaction");
+    let apiKeyEntry = transaction.payload["entries"]
+        .as_array()
+        .unwrap()
         .iter()
-        .find(|operation| operation.payload["key"] == "api_key")
-        .expect("API key operation");
-    assert_eq!(apiKeyOperation.operation, "set");
-    assert_eq!(apiKeyOperation.payload["value"], "sk-model-secret");
-    assert_eq!(apiKeyOperation.payload["encrypted"], true);
+        .find(|entry| entry["key"] == "api_key")
+        .unwrap();
+    assert_eq!(apiKeyEntry["operation"], "set");
+    assert_eq!(apiKeyEntry["value"], "sk-model-secret");
+    assert_eq!(transaction.payload["encrypted"], true);
 }
 
 #[test]
@@ -724,153 +788,69 @@ fn synchronized_preference_keys_merge_independently() {
     let preferences = targetStore.data().expect("merged target preferences");
     assert_eq!(
         preferences.get(&stringPreferencesKey("theme")),
-        Some(&"dark".to_string())
+        Some(&json!("dark"))
     );
     assert_eq!(
         preferences.get(&stringPreferencesKey("language")),
-        Some(&"zh-CN".to_string())
+        Some(&json!("zh-CN"))
     );
 }
 
 #[test]
-/// Verifies structured JSON sync sends leaf values and merges concurrent provider edits.
-fn structured_json_preferences_merge_provider_fields_and_model_items() {
+/// Verifies complete entity synchronization preserves nulls and concurrent distinct records.
+fn whole_json_preferences_sync_independent_records() {
     let firstHost = Arc::new(MemoryStorageHost::default());
     let secondHost = Arc::new(MemoryStorageHost::default());
     let targetHost = Arc::new(MemoryStorageHost::default());
-    let storagePath = format!("{CONFIG_PREFERENCES_DIR_PATH}/structured_merge.preferences.json");
-    let providerKey = stringPreferencesKey("provider_test");
-    let baselineProvider = json!({
-        "id": "provider-test",
-        "name": "Provider",
-        "endpoint": "https://old.example.com",
-        "apiKey": "sk-old",
-        "optionalConfig": {"enabled": true},
-        "models": [
-            {
-                "id": "model-a",
-                "parameters": [
-                    {
-                        "id": "temperature",
-                        "currentValue": 0.2,
-                        "description": "x".repeat(2048)
-                    }
-                ]
-            }
-        ]
-    });
-    let baselineEncoded = serde_json::to_string(&baselineProvider).expect("baseline provider JSON");
-
-    let firstStore = PreferencesDataStore::newWithStorage(firstHost.clone(), storagePath.clone())
-        .withStructuredJsonSync();
-    let secondStore = PreferencesDataStore::newWithStorage(secondHost.clone(), storagePath.clone())
-        .withStructuredJsonSync();
-    let targetStore = PreferencesDataStore::newSpaceWithResolvedPath(
-        targetHost.clone(),
-        std::path::PathBuf::from("D:/runtime/physical-structured-merge.preferences.json"),
-        storagePath.clone(),
-        false,
-    )
-    .withStructuredJsonSync();
-    for store in [&firstStore, &secondStore, &targetStore] {
-        store
-            .edit(|preferences| preferences.set(&providerKey, baselineEncoded.clone()))
-            .expect("baseline provider write");
-    }
-    let firstClock = SyncOperationStore::new(firstHost.clone(), RUNTIME_SYNC_DIR_PATH)
-        .localClock()
-        .expect("first baseline clock");
-    let secondClock = SyncOperationStore::new(secondHost.clone(), RUNTIME_SYNC_DIR_PATH)
-        .localClock()
-        .expect("second baseline clock");
-
+    let path = format!("{CONFIG_PREFERENCES_DIR_PATH}/whole_record_sync.preferences.json");
+    let firstStore = PreferencesDataStore::newWithStorage(firstHost.clone(), path.clone());
+    let secondStore = PreferencesDataStore::newWithStorage(secondHost.clone(), path.clone());
+    let targetStore = PreferencesDataStore::newWithStorage(targetHost.clone(), path);
+    let first = json!({"id":"A", "name":"First", "models":[{"id":"m", "optional":null}]});
+    let second = json!({"id":"B", "name":"Second", "models":[]});
     firstStore
         .edit(|preferences| {
-            let mut provider: Value = serde_json::from_str(
-                preferences
-                    .get(&providerKey)
-                    .expect("first provider preference"),
-            )
-            .expect("first provider JSON");
-            provider["apiKey"] = json!("sk-new");
-            provider["optionalConfig"] = Value::Null;
-            provider["models"][0]["parameters"][0]["currentValue"] = json!(0.7);
-            preferences.set(
-                &providerKey,
-                serde_json::to_string(&provider).expect("updated first provider JSON"),
-            );
+            preferences.set(&stringPreferencesKey("provider_A"), first.clone());
         })
-        .expect("first structured edit");
+        .unwrap();
     secondStore
         .edit(|preferences| {
-            let mut provider: Value = serde_json::from_str(
-                preferences
-                    .get(&providerKey)
-                    .expect("second provider preference"),
-            )
-            .expect("second provider JSON");
-            provider["endpoint"] = json!("https://new.example.com");
-            preferences.set(
-                &providerKey,
-                serde_json::to_string(&provider).expect("updated second provider JSON"),
-            );
+            preferences.set(&stringPreferencesKey("provider_B"), second.clone());
+            preferences.set(&stringPreferencesKey("nullable"), Value::Null);
         })
-        .expect("second structured edit");
-
+        .unwrap();
     let mut operations = SyncOperationStore::new(firstHost, RUNTIME_SYNC_DIR_PATH)
-        .operationsSince(&firstClock, &["preferences".to_string()], 10)
-        .expect("first structured operations");
+        .operationsSince(&SyncClock::empty(), &["preferences".to_owned()], 512)
+        .unwrap();
     operations.extend(
         SyncOperationStore::new(secondHost, RUNTIME_SYNC_DIR_PATH)
-            .operationsSince(&secondClock, &["preferences".to_string()], 10)
-            .expect("second structured operations"),
+            .operationsSince(&SyncClock::empty(), &["preferences".to_owned()], 512)
+            .unwrap(),
     );
-    assert_eq!(operations.len(), 4);
-    let apiKeyOperation = operations
-        .iter()
-        .find(|operation| operation.payload["jsonMutation"]["value"] == "sk-new")
-        .expect("API key leaf operation");
-    assert!(
-        serde_json::to_vec(&apiKeyOperation.payload)
-            .expect("API key operation payload")
-            .len()
-            < baselineEncoded.len()
-    );
-
-    targetStore.data().expect("loaded target preferences");
-    let changeVersionBeforeSync = *targetStore
-        .changeSignal
-        .version
-        .lock()
-        .expect("change version mutex");
-    let writesBeforeSync = targetHost.writeCount();
+    assert_eq!(operations.len(), 2);
+    for operation in &operations {
+        assert!(operation.payload.get("jsonMutation").is_none());
+        assert!(operation.payload.get("jsonPath").is_none());
+    }
     let entries = operations
         .iter()
         .map(PreferencesSyncedEntry::fromOperation)
         .collect::<Result<Vec<_>, _>>()
-        .expect("decoded structured preference operations");
-    PreferencesDataStore::applySyncedEntriesWithStorage(targetHost.clone(), &entries)
-        .expect("structured preference operation application");
-    assert_eq!(targetHost.writeCount(), writesBeforeSync + 1);
+        .unwrap();
+    PreferencesDataStore::applySyncedEntriesWithStorage(targetHost, &entries).unwrap();
+    let preferences = targetStore.data().unwrap();
     assert_eq!(
-        *targetStore
-            .changeSignal
-            .version
-            .lock()
-            .expect("change version mutex"),
-        changeVersionBeforeSync + 1
+        preferences.get(&stringPreferencesKey("provider_A")),
+        Some(&first)
     );
-    let preferences = targetStore.data().expect("merged structured preferences");
-    let provider: Value = serde_json::from_str(
-        preferences
-            .get(&providerKey)
-            .expect("merged provider preference"),
-    )
-    .expect("merged provider JSON");
-    assert_eq!(provider["apiKey"], "sk-new");
-    assert_eq!(provider["endpoint"], "https://new.example.com");
-    assert_eq!(provider["optionalConfig"], Value::Null);
-    assert_eq!(provider["models"][0]["parameters"][0]["currentValue"], 0.7);
+    assert_eq!(
+        preferences.get(&stringPreferencesKey("provider_B")),
+        Some(&second)
+    );
+    assert_eq!(
+        preferences.get(&stringPreferencesKey("nullable")),
+        Some(&Value::Null)
+    );
 }
 
 #[test]
@@ -898,11 +878,11 @@ fn stores_with_same_path_share_latest_in_memory_preferences() {
     let preferences = first.data().expect("preferences");
     assert_eq!(
         preferences.get(&stringPreferencesKey("api_key")),
-        Some(&"sk-test".to_string())
+        Some(&json!("sk-test"))
     );
     assert_eq!(
         preferences.get(&stringPreferencesKey("provider_list")),
-        Some(&"[\"DEEPSEEK\"]".to_string())
+        Some(&json!("[\"DEEPSEEK\"]"))
     );
 }
 
@@ -975,14 +955,14 @@ fn reads_do_not_wait_for_an_in_progress_preferences_write() {
         .expect("data result");
     assert_eq!(
         preferences.get(&stringPreferencesKey("theme")),
-        Some(&"light".to_string())
+        Some(&json!("light"))
     );
     assert_eq!(
         store
             .data()
             .expect("updated preferences read")
             .get(&stringPreferencesKey("theme")),
-        Some(&"dark".to_string())
+        Some(&json!("dark"))
     );
 }
 
@@ -1054,7 +1034,9 @@ fn state_in_releases_observation_on_last_state_drop() {
     drop(retained);
     assert!(observationCancelled.isCancelled());
     // A late notification from the old source is harmless.
-    for callback in callbacks.lock().unwrap().iter() { callback(); }
+    for callback in callbacks.lock().unwrap().iter() {
+        callback();
+    }
 }
 
 #[test]
@@ -1069,16 +1051,14 @@ fn structured_model_sync_after_editing_and_deleting_unused_model() {
         "models": [{"id": "deepseek-v4-flash", "capabilitiesOverride": {"toolCall": true}}]
     });
     let sourceStore =
-        PreferencesDataStore::newWithStorage(sourceHost.clone(), MODEL_CONFIGS_PREFERENCES_PATH)
-            .withStructuredJsonSync();
+        PreferencesDataStore::newWithStorage(sourceHost.clone(), MODEL_CONFIGS_PREFERENCES_PATH);
     let targetStore =
-        PreferencesDataStore::newWithStorage(targetHost.clone(), MODEL_CONFIGS_PREFERENCES_PATH)
-            .withStructuredJsonSync();
+        PreferencesDataStore::newWithStorage(targetHost.clone(), MODEL_CONFIGS_PREFERENCES_PATH);
     // Managers create their baseline in a local, non-exported schema migration.
     for store in [&sourceStore, &targetStore] {
         store
             .migrate(|preferences| {
-                preferences.set(&providerKey, baseline.to_string());
+                preferences.set(&providerKey, baseline.clone());
                 Ok::<(), PreferencesDataStoreError>(())
             })
             .expect("initialize local defaults");
@@ -1086,7 +1066,7 @@ fn structured_model_sync_after_editing_and_deleting_unused_model() {
     let write = |provider: &Value| {
         sourceStore
             .edit(|preferences| {
-                preferences.set(&providerKey, provider.to_string());
+                preferences.set(&providerKey, provider.clone());
             })
             .expect("edit source provider");
     };
@@ -1115,7 +1095,7 @@ fn structured_model_sync_after_editing_and_deleting_unused_model() {
     PreferencesDataStore::applySyncedEntriesWithStorage(targetHost, &entries)
         .expect("new device must receive the configured model");
     let preferences = targetStore.data().expect("synced provider");
-    let actual: Value = serde_json::from_str(preferences.get(&providerKey).unwrap()).unwrap();
+    let actual = preferences.get(&providerKey).unwrap().clone();
     assert_eq!(actual, provider);
 }
 
@@ -1131,8 +1111,7 @@ fn preference_sync_batch_validation_keeps_chat_binding_when_model_file_fails() {
         FUNCTIONAL_CONFIGS_PREFERENCES_PATH,
     );
     let sourceModels =
-        PreferencesDataStore::newWithStorage(sourceHost.clone(), MODEL_CONFIGS_PREFERENCES_PATH)
-            .withStructuredJsonSync();
+        PreferencesDataStore::newWithStorage(sourceHost.clone(), MODEL_CONFIGS_PREFERENCES_PATH);
     let targetBindings = PreferencesDataStore::newWithStorage(
         targetHost.clone(),
         FUNCTIONAL_CONFIGS_PREFERENCES_PATH,
@@ -1142,7 +1121,7 @@ fn preference_sync_batch_validation_keeps_chat_binding_when_model_file_fails() {
     let newBinding = json!({"CHAT": {"providerId": "DEEPSEEK", "modelId": "deepseek-flash"}});
     targetBindings
         .migrate(|preferences| {
-            preferences.set(&bindingKey, originalBinding.to_string());
+            preferences.set(&bindingKey, originalBinding.clone());
             Ok::<(), PreferencesDataStoreError>(())
         })
         .unwrap();
@@ -1157,14 +1136,14 @@ fn preference_sync_batch_validation_keeps_chat_binding_when_model_file_fails() {
         .unwrap();
     sourceBindings
         .edit(|preferences| {
-            preferences.set(&bindingKey, newBinding.to_string());
+            preferences.set(&bindingKey, newBinding.clone());
         })
         .unwrap();
     sourceModels
         .edit(|preferences| {
             preferences.set(
                 &providerKey,
-                json!({"id": "DEEPSEEK", "models": [{"id": "deepseek-flash"}]}).to_string(),
+                json!({"id": "DEEPSEEK", "models": [{"id": "deepseek-flash"}]}),
             );
         })
         .unwrap();
@@ -1176,17 +1155,18 @@ fn preference_sync_batch_validation_keeps_chat_binding_when_model_file_fails() {
         .map(PreferencesSyncedEntry::fromOperation)
         .collect::<Result<Vec<_>, _>>()
         .unwrap();
+    targetHost
+        .writeBytes(MODEL_CONFIGS_PREFERENCES_PATH, b"{")
+        .unwrap();
     let writesBefore = targetHost.writeCount();
     let error =
         PreferencesDataStore::applySyncedPreferencesWithStorage(targetHost.clone(), &entries)
-            .expect_err("a model delta without its baseline cannot be applied");
-    assert!(error
-        .to_string()
-        .contains("structured preference entry is missing"));
+            .expect_err("a malformed model preference file cannot be applied");
+    assert!(matches!(error, PreferencesDataStoreError::Json(_)));
     assert_eq!(targetHost.writeCount(), writesBefore);
     assert_eq!(
         targetBindings.data().unwrap().get(&bindingKey),
-        Some(&originalBinding.to_string())
+        Some(&originalBinding)
     );
 }
 
@@ -1215,10 +1195,10 @@ fn preference_sync_batch_publishes_models_before_binding_observers_run() {
     let binding = json!({"CHAT": {"providerId": "DEEPSEEK", "modelId": "deepseek-flash"}});
     let provider = json!({"id": "DEEPSEEK", "models": [{"id": "deepseek-flash"}]});
     sourceBindings
-        .edit(|preferences| preferences.set(&bindingKey, binding.to_string()))
+        .edit(|preferences| preferences.set(&bindingKey, binding.clone()))
         .unwrap();
     sourceModels
-        .edit(|preferences| preferences.set(&providerKey, provider.to_string()))
+        .edit(|preferences| preferences.set(&providerKey, provider.clone()))
         .unwrap();
     let observed = Arc::new(Mutex::new(Vec::new()));
     let observedForSubscription = observed.clone();
@@ -1247,12 +1227,12 @@ fn preference_sync_batch_publishes_models_before_binding_observers_run() {
         .collect::<Result<Vec<_>, _>>()
         .unwrap();
     PreferencesDataStore::applySyncedPreferencesWithStorage(targetHost, &entries).unwrap();
-    assert_eq!(*observed.lock().unwrap(), vec![Some(provider.to_string())]);
+    assert_eq!(*observed.lock().unwrap(), vec![Some(provider.clone())]);
 }
 
 /// Executes preference observation immediately so a test can verify that no
 /// callback sees a partially published multi-file synchronization batch.
-struct ImmediatePreferenceObserverScheduler;
+pub(super) struct ImmediatePreferenceObserverScheduler;
 
 impl operit_host_api::HostRuntimeTaskSchedulerHost for ImmediatePreferenceObserverScheduler {
     fn monotonicTimeMillis(&self) -> operit_host_api::HostResult<u64> {
@@ -1312,15 +1292,15 @@ impl operit_host_api::HostRuntimeTaskSchedulerHost for ImmediatePreferenceObserv
     }
 }
 
-
-
 fn synchronizedPreferenceSet(path: &str, encrypted: bool) -> PreferencesSyncedEntry {
     PreferencesSyncedEntry {
         storagePath: path.to_string(),
         encrypted,
+        schemaVersion: None,
+        formatVersion: 2,
         mutation: super::PreferencesSyncedMutation::SetEntry {
             key: "setting".to_string(),
-            value: "synced-value".to_string(),
+            value: json!("synced-value"),
         },
     }
 }
@@ -1329,7 +1309,10 @@ fn synchronizedPreferenceSet(path: &str, encrypted: bool) -> PreferencesSyncedEn
 fn preference_sync_replay_skips_unchanged_files_and_notifications() {
     let host = Arc::new(MemoryStorageHost::default());
     let store = PreferencesDataStore::newWithStorage(host.clone(), MODEL_CONFIGS_PREFERENCES_PATH);
-    let entries = [synchronizedPreferenceSet(MODEL_CONFIGS_PREFERENCES_PATH, false)];
+    let entries = [synchronizedPreferenceSet(
+        MODEL_CONFIGS_PREFERENCES_PATH,
+        false,
+    )];
     PreferencesDataStore::applySyncedPreferencesWithStorage(host.clone(), &entries).unwrap();
     let writes = host.writeCount();
     let version = *store.changeSignal.version.lock().unwrap();
@@ -1360,7 +1343,10 @@ fn node_local_delete_clears_shared_snapshot_and_recreates_identical_records() {
     let first = super::CoreNodeStateStore::newWithStorage(host.clone(), path);
     let second = super::CoreNodeStateStore::newWithStorage(host.clone(), path);
     let mut snapshot = super::emptyPreferences();
-    snapshot.set(&stringPreferencesKey("record"), "unchanged-profile".to_string());
+    snapshot.set(
+        &stringPreferencesKey("record"),
+        "unchanged-profile".to_string(),
+    );
     first.replaceRecoverably(snapshot.clone()).unwrap();
     assert_eq!(second.data().unwrap(), snapshot);
     first.delete().unwrap();
@@ -1370,4 +1356,873 @@ fn node_local_delete_clears_shared_snapshot_and_recreates_identical_records() {
     assert!(host.exists(path).unwrap());
     assert_eq!(first.data().unwrap(), snapshot);
     assert!(!host.exists("runtime/sync/operations").unwrap());
+}
+
+/// Builds a native complete-entry operation without relying on a local journal.
+fn nativePreferenceOperation(
+    path: &str,
+    entries: Vec<(&str, Value)>,
+    sequence: i64,
+) -> crate::SyncOperationStore::SyncOperation {
+    use crate::SyncOperationStore::{SyncOperation, SyncOperationSemantics};
+    let transaction = entries.len() > 1;
+    let mut keys = entries.iter().map(|(key, _)| *key).collect::<Vec<_>>();
+    keys.sort();
+    let (entityId, payload) = if transaction {
+        (
+            serde_json::to_string(&(path, keys)).unwrap(),
+            json!({
+                "storagePath":path, "encrypted":false, "formatVersion":2,
+                "entries":entries.into_iter().map(|(key, value)| json!({"key":key,"operation":"set","value":value})).collect::<Vec<_>>()
+            }),
+        )
+    } else {
+        (
+            super::preferenceMutationEntityId(path, entries[0].0, &[]).unwrap(),
+            json!({
+                "storagePath":path, "encrypted":false, "formatVersion":2, "key":entries[0].0,"value":entries[0].1
+            }),
+        )
+    };
+    SyncOperation {
+        opId: format!("test:{sequence}"),
+        originDeviceId: "test".into(),
+        sequence,
+        domain: "preferences".into(),
+        entityType: "test".into(),
+        entityId,
+        operation: if transaction { "transaction" } else { "set" }.into(),
+        semantics: if transaction {
+            SyncOperationSemantics::Transaction
+        } else {
+            SyncOperationSemantics::EntityState
+        },
+        payload,
+        createdAt: sequence,
+        schemaVersion: 1,
+    }
+}
+
+/// Replays overlapping edits in either arrival order without losing the transaction's other record.
+#[test]
+fn preference_transactions_converge_when_an_overlapping_edit_arrives_first() {
+    let path = "runtime/config/preferences/transaction-order.preferences.json";
+    let first = nativePreferenceOperation(
+        path,
+        vec![("A", json!({"name":"old"})), ("B", json!({"name":"keep"}))],
+        1,
+    );
+    let later = nativePreferenceOperation(path, vec![("A", json!({"name":"new"}))], 2);
+    let forward = Arc::new(MemoryStorageHost::default());
+    let reverse = Arc::new(MemoryStorageHost::default());
+    crate::PreferenceMerge::applyOperations(
+        forward.clone(),
+        &crate::PreferenceMerge::PreferenceMergeSchema::default(),
+        &[],
+        &[first.clone()],
+        |_, _| true,
+        true,
+    )
+    .unwrap();
+    crate::PreferenceMerge::applyOperations(
+        forward.clone(),
+        &crate::PreferenceMerge::PreferenceMergeSchema::default(),
+        &[first.clone()],
+        &[later.clone()],
+        |_, _| true,
+        true,
+    )
+    .unwrap();
+    crate::PreferenceMerge::applyOperations(
+        reverse.clone(),
+        &crate::PreferenceMerge::PreferenceMergeSchema::default(),
+        &[],
+        &[later.clone()],
+        |_, _| true,
+        true,
+    )
+    .unwrap();
+    crate::PreferenceMerge::applyOperations(
+        reverse.clone(),
+        &crate::PreferenceMerge::PreferenceMergeSchema::default(),
+        &[later],
+        &[first],
+        |_, _| true,
+        true,
+    )
+    .unwrap();
+    let result = PreferencesDataStore::newNodeLocalWithStorage(forward, path, false)
+        .data()
+        .unwrap();
+    assert_eq!(
+        result,
+        PreferencesDataStore::newNodeLocalWithStorage(reverse, path, false)
+            .data()
+            .unwrap()
+    );
+    assert_eq!(
+        result.get(&stringPreferencesKey("A")),
+        Some(&json!({"name":"new"}))
+    );
+    assert_eq!(
+        result.get(&stringPreferencesKey("B")),
+        Some(&json!({"name":"keep"}))
+    );
+}
+
+/// Rejects a duplicate business key before reading or publishing any preference file.
+#[test]
+fn preference_transaction_validation_rejects_the_entire_batch() {
+    let path = "runtime/config/preferences/invalid-transaction.preferences.json";
+    let host = Arc::new(MemoryStorageHost::default());
+    let valid = nativePreferenceOperation(path, vec![("first", json!(true))], 1);
+    let mut invalid = nativePreferenceOperation(path, vec![("A", json!(1)), ("B", json!(2))], 2);
+    invalid.payload["entries"][1]["key"] = json!("A");
+    assert!(crate::PreferenceMerge::applyOperations(
+        host.clone(),
+        &crate::PreferenceMerge::PreferenceMergeSchema::default(),
+        &[],
+        &[valid, invalid],
+        |_, _| true,
+        true,
+    )
+    .is_err());
+    assert_eq!(host.writeCount(), 0);
+    assert_eq!(host.readCount(), 0);
+}
+
+/// Keeps schema metadata inside a complete migration payload so a new peer does not rerun legacy conversion.
+#[test]
+fn preference_migration_sync_initializes_the_receiving_schema() {
+    let path = "runtime/config/preferences/schema-sync.preferences.json";
+    let source = Arc::new(MemoryStorageHost::default());
+    source.writeBytes(path, &serde_json::to_vec(&json!({
+        PREFERENCES_SCHEMA_VERSION_KEY_NAME:"1", "A":"{\"name\":\"legacy\"}", "obsolete_list":"[\"A\"]"
+    })).unwrap()).unwrap();
+    let sourceStore =
+        PreferencesDataStore::newWithStorage(source.clone(), path).withSchema(2, |version, p| {
+            match version {
+                0 => Ok(()),
+                1 => {
+                    let key = stringPreferencesKey("A");
+                    let value: Value = serde_json::from_str(&p.getTyped::<String>(&key)?.unwrap())?;
+                    p.set(&key, value);
+                    p.remove(&stringPreferencesKey("obsolete_list"));
+                    Ok(())
+                }
+                from => Err(PreferencesDataStoreError::MissingMigration { from, to: from + 1 }),
+            }
+        });
+    sourceStore.data().unwrap();
+    let operations = SyncOperationStore::new(source, RUNTIME_SYNC_DIR_PATH)
+        .operationsSince(&SyncClock::empty(), &["preferences".into()], 100)
+        .unwrap();
+    assert_eq!(operations.len(), 1);
+    assert_eq!(operations[0].payload["schemaVersion"], 2);
+    assert_eq!(operations[0].payload["migrationSnapshot"], true);
+    assert!(operations[0].payload["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|entry| entry["key"] != PREFERENCES_SCHEMA_VERSION_KEY_NAME));
+    let target = Arc::new(MemoryStorageHost::default());
+    crate::PreferenceMerge::applyOperations(
+        target.clone(),
+        &crate::PreferenceMerge::PreferenceMergeSchema::default(),
+        &[],
+        &operations,
+        |_, _| true,
+        true,
+    )
+    .unwrap();
+    let targetStore = PreferencesDataStore::newWithStorage(target, path).withSchema(2, |_, _| {
+        panic!("native synchronized schema must not execute a legacy migration")
+    });
+    assert_eq!(targetStore.schemaVersion().unwrap(), 2);
+    assert_eq!(
+        targetStore.data().unwrap().get(&stringPreferencesKey("A")),
+        Some(&json!({"name":"legacy"}))
+    );
+}
+
+/// A migration supersedes historical encoded values even if a stale operation arrives after it.
+#[test]
+fn preference_migration_replay_supersedes_legacy_encoded_root_values() {
+    let path = "runtime/config/preferences/legacy-replay.preferences.json";
+    let mut old = nativePreferenceOperation(path, vec![("A", json!("{\"name\":\"old\"}"))], 1);
+    old.payload.as_object_mut().unwrap().remove("formatVersion");
+    let native = nativePreferenceOperation(path, vec![("A", json!({"name":"native"}))], 2);
+    let host = Arc::new(MemoryStorageHost::default());
+    crate::PreferenceMerge::applyOperations(
+        host.clone(),
+        &crate::PreferenceMerge::PreferenceMergeSchema::default(),
+        &[],
+        &[native.clone()],
+        |_, _| true,
+        true,
+    )
+    .unwrap();
+    crate::PreferenceMerge::applyOperations(
+        host.clone(),
+        &crate::PreferenceMerge::PreferenceMergeSchema::default(),
+        &[native],
+        &[old],
+        |_, _| true,
+        true,
+    )
+    .unwrap();
+    assert_eq!(
+        PreferencesDataStore::newNodeLocalWithStorage(host, path, false)
+            .data()
+            .unwrap()
+            .get(&stringPreferencesKey("A")),
+        Some(&json!({"name":"native"}))
+    );
+}
+
+/// Retiring one key from an immutable transaction preserves its other business records.
+#[test]
+fn preference_transaction_owner_retirement_preserves_active_entries() {
+    let path = "runtime/config/preferences/owner-retirement.preferences.json";
+    let operation = nativePreferenceOperation(
+        path,
+        vec![("retired", json!(true)), ("active", json!({"name":"keep"}))],
+        1,
+    );
+    let original = operation.clone();
+    let host = Arc::new(MemoryStorageHost::default());
+    crate::PreferenceMerge::applyOperations(
+        host.clone(),
+        &crate::PreferenceMerge::PreferenceMergeSchema::default(),
+        &[],
+        &[operation.clone()],
+        |_, key| key != "retired", true,
+    )
+    .unwrap();
+    let snapshot = PreferencesDataStore::newNodeLocalWithStorage(host, path, false)
+        .data()
+        .unwrap();
+    assert!(!snapshot.contains(&stringPreferencesKey("retired")));
+    assert_eq!(
+        snapshot.get(&stringPreferencesKey("active")),
+        Some(&json!({"name":"keep"}))
+    );
+    assert_eq!(original, operation);
+}
+
+/// Internal conflict history retains local provenance even after the Space export boundary advances.
+#[test]
+fn preference_replay_history_is_independent_of_the_export_floor() {
+    let path = "runtime/config/preferences/export-floor.preferences.json";
+    let host = Arc::new(MemoryStorageHost::default());
+    let data = PreferencesDataStore::newWithStorage(host.clone(), path);
+    data.edit(|p| {
+        p.set(&stringPreferencesKey("A"), json!({"name":"local"}));
+        p.set(&stringPreferencesKey("B"), json!({"name":"keep"}));
+    })
+    .unwrap();
+    let journal = SyncOperationStore::new(host.clone(), RUNTIME_SYNC_DIR_PATH);
+    let history = journal.preferenceHistory().unwrap();
+    journal.markLocalOperationsUnexportable().unwrap();
+    assert!(journal
+        .operationsSince(&SyncClock::empty(), &["preferences".into()], 100)
+        .unwrap()
+        .is_empty());
+    assert_eq!(journal.preferenceHistory().unwrap(), history);
+    let remote = nativePreferenceOperation(path, vec![("A", json!({"name":"remote-old"}))], 1);
+    crate::PreferenceMerge::applyOperations(
+        host,
+        &crate::PreferenceMerge::PreferenceMergeSchema::default(),
+        &history,
+        &[remote],
+        |_, _| true,
+        true,
+    )
+    .unwrap();
+    assert_eq!(
+        data.data().unwrap().get(&stringPreferencesKey("A")),
+        Some(&json!({"name":"local"}))
+    );
+}
+
+/// A stale legacy writer must not replace native values in an already migrated file.
+#[test]
+fn preference_sync_rejects_legacy_payloads_on_a_migrated_owner() {
+    let path = "runtime/config/preferences/stale-owner.preferences.json";
+    let host = Arc::new(MemoryStorageHost::default());
+    let store = PreferencesDataStore::newNodeLocalWithStorage(host.clone(), path, false)
+        .withSchema(2, |_, _| Ok(()));
+    store
+        .edit(|p| p.set(&stringPreferencesKey("A"), json!({"name":"native"})))
+        .unwrap();
+    let before = host.writeCount();
+    let mut old = nativePreferenceOperation(path, vec![("A", json!("encoded"))], 1);
+    old.payload.as_object_mut().unwrap().remove("formatVersion");
+    assert!(crate::PreferenceMerge::applyOperations(
+        host.clone(),
+        &crate::PreferenceMerge::PreferenceMergeSchema::default(),
+        &[],
+        &[old],
+        |_, _| true,
+        true,
+    )
+    .is_err());
+    assert_eq!(host.writeCount(), before);
+    assert_eq!(
+        store.data().unwrap().get(&stringPreferencesKey("A")),
+        Some(&json!({"name":"native"}))
+    );
+}
+
+/// Replaying a complete newer schema snapshot never executes older native schema operations on the current file.
+#[test]
+fn preference_replay_supersedes_older_native_schema_history() {
+    let path = "runtime/config/preferences/native-version-replay.preferences.json";
+    let host = Arc::new(MemoryStorageHost::default());
+    let mut old = nativePreferenceOperation(
+        path,
+        vec![("A", json!({"name":"old"})), ("B", json!(true))],
+        1,
+    );
+    old.payload["schemaVersion"] = json!(2);
+    let mut new = nativePreferenceOperation(
+        path,
+        vec![("A", json!({"name":"new"})), ("B", json!(false))],
+        2,
+    );
+    new.payload["schemaVersion"] = json!(4);
+    crate::PreferenceMerge::applyOperations(
+        host.clone(),
+        &crate::PreferenceMerge::PreferenceMergeSchema::default(),
+        &[],
+        &[new.clone()],
+        |_, _| true,
+        true,
+    )
+    .unwrap();
+    crate::PreferenceMerge::applyOperations(
+        host.clone(),
+        &crate::PreferenceMerge::PreferenceMergeSchema::default(),
+        &[new],
+        &[old],
+        |_, _| true,
+        true,
+    )
+    .unwrap();
+    let result = PreferencesDataStore::newNodeLocalWithStorage(host, path, false)
+        .data()
+        .unwrap();
+    assert_eq!(
+        result.get(&stringPreferencesKey(PREFERENCES_SCHEMA_VERSION_KEY_NAME)),
+        Some(&json!(4))
+    );
+    assert_eq!(
+        result.get(&stringPreferencesKey("A")),
+        Some(&json!({"name":"new"}))
+    );
+    assert_eq!(result.get(&stringPreferencesKey("B")), Some(&json!(false)));
+}
+
+/// Replays explicit increment and object-field operations exactly once across repeated synchronization.
+#[test]
+fn explicit_preference_mutations_converge_without_business_key_policies() {
+    let path = "runtime/config/preferences/explicit-mutations.preferences.json";
+    let firstHost = Arc::new(MemoryStorageHost::default());
+    let secondHost = Arc::new(MemoryStorageHost::default());
+    let first = PreferencesDataStore::newWithStorage(firstHost.clone(), path);
+    let second = PreferencesDataStore::newWithStorage(secondHost.clone(), path);
+    first
+        .try_edit_result(|preferences| -> Result<(), PreferencesDataStoreError> {
+            preferences.incrementInteger(&stringPreferencesKey("arbitrary_counter"), 7)?;
+            preferences.incrementInteger(&stringPreferencesKey("arbitrary_counter"), 5)?;
+            preferences.setObjectField(
+                &stringPreferencesKey("arbitrary_object"),
+                "left",
+                json!(true),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    second
+        .try_edit_result(|preferences| -> Result<(), PreferencesDataStoreError> {
+            preferences.incrementInteger(&stringPreferencesKey("arbitrary_counter"), 11)?;
+            preferences.setObjectField(
+                &stringPreferencesKey("arbitrary_object"),
+                "right",
+                json!(false),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let firstHistory = SyncOperationStore::new(firstHost.clone(), RUNTIME_SYNC_DIR_PATH)
+        .preferenceHistory()
+        .unwrap();
+    let secondHistory = SyncOperationStore::new(secondHost.clone(), RUNTIME_SYNC_DIR_PATH)
+        .preferenceHistory()
+        .unwrap();
+    let schema = crate::PreferenceMerge::PreferenceMergeSchema::default();
+    for _ in 0..2 {
+        crate::PreferenceMerge::applyOperations(
+            firstHost.clone(),
+            &schema,
+            &firstHistory,
+            &secondHistory,
+            |_, _| true,
+            true,
+        )
+        .unwrap();
+        crate::PreferenceMerge::applyOperations(
+            secondHost.clone(),
+            &schema,
+            &secondHistory,
+            &firstHistory,
+            |_, _| true,
+            true,
+        )
+        .unwrap();
+        for store in [&first, &second] {
+            let snapshot = store.data().unwrap();
+            assert_eq!(
+                snapshot.get(&stringPreferencesKey("arbitrary_counter")),
+                Some(&json!(23))
+            );
+            assert_eq!(
+                snapshot.get(&stringPreferencesKey("arbitrary_object")),
+                Some(&json!({"left":true,"right":false}))
+            );
+        }
+    }
+}
+
+/// Rejects arithmetic overflow before any atomic preference transaction is persisted.
+#[test]
+fn explicit_preference_increment_overflow_preserves_the_committed_snapshot() {
+    let host = Arc::new(MemoryStorageHost::default());
+    let store = PreferencesDataStore::newWithStorage(
+        host.clone(),
+        "runtime/config/preferences/increment-overflow.preferences.json",
+    );
+    store
+        .edit(|preferences| preferences.set(&stringPreferencesKey("count"), i64::MAX))
+        .unwrap();
+    let writes = host.writeCount();
+    let result = store.try_edit_result(|preferences| -> Result<(), PreferencesDataStoreError> {
+        preferences.set(&stringPreferencesKey("uncommitted"), true);
+        preferences.incrementInteger(&stringPreferencesKey("count"), 1)
+    });
+    assert!(result.is_err());
+    assert_eq!(host.writeCount(), writes);
+    assert!(!store
+        .data()
+        .unwrap()
+        .contains(&stringPreferencesKey("uncommitted")));
+}
+
+/// Declares a business-free UUID catalog used by identity history regressions.
+fn identityHistorySchema() -> crate::PreferenceMerge::PreferenceMergeSchema {
+    use crate::PreferenceMerge::*;
+    PreferenceMergeSchema {
+        stores: vec![PreferenceMergeStore {
+            path: "runtime/config/preferences/identity-history.preferences.json".to_string(),
+            encrypted: false,
+            merge: operit_host_api::PluginStorage::StoragePreferencesMergeDescriptor {
+                version: 1,
+                catalog: Some(operit_host_api::PluginStorage::StoragePreferencesMergeCatalog {
+                    key_prefix: "entity_".to_string(),
+                    key_suffix: "".to_string(),
+                    identity_field: "id".to_string(),
+                    name_field: "name".to_string(),
+                    ignored_fields: vec!["updatedAt".to_string()],
+                    retired_keys: vec![],
+                }),
+                references: vec![],
+                projection: None,
+            },
+        }],
+    }
+}
+
+/// Historical equality does not discard independently edited identities in either delivery order.
+#[test]
+fn catalog_merge_compares_current_tips_instead_of_historical_snapshots() {
+    let schema = identityHistorySchema();
+    let path = schema.stores[0].path.as_str();
+    let operations = vec![
+        nativePreferenceOperation(
+            path,
+            vec![("entity_a", json!({"id":"a","name":"Same","value":0}))],
+            1,
+        ),
+        nativePreferenceOperation(
+            path,
+            vec![("entity_b", json!({"id":"b","name":"Same","value":0}))],
+            2,
+        ),
+        nativePreferenceOperation(
+            path,
+            vec![("entity_a", json!({"id":"a","name":"Same","value":1}))],
+            3,
+        ),
+        nativePreferenceOperation(
+            path,
+            vec![("entity_b", json!({"id":"b","name":"Same","value":2}))],
+            4,
+        ),
+    ];
+    for incoming in [
+        operations.clone(),
+        operations.iter().rev().cloned().collect(),
+    ] {
+        let host = Arc::new(MemoryStorageHost::default());
+        let refs = crate::PreferenceMerge::applyOperations(
+            host.clone(),
+            &schema,
+            &[],
+            &incoming,
+            |_, _| true,
+            true,
+        )
+        .unwrap();
+        assert!(refs.is_empty());
+        let snapshot = PreferencesDataStore::newNodeLocalWithStorage(host.clone(), path, false)
+            .data()
+            .unwrap();
+        assert_eq!(
+            snapshot.get(&stringPreferencesKey("entity_a")),
+            Some(&json!({"id":"a","name":"Same","value":1}))
+        );
+        assert_eq!(
+            snapshot.get(&stringPreferencesKey("entity_b")),
+            Some(&json!({"id":"b","name":"Same（1）","value":2}))
+        );
+        assert!(SyncOperationStore::new(host, RUNTIME_SYNC_DIR_PATH)
+            .preferenceHistory()
+            .unwrap()
+            .is_empty());
+    }
+}
+
+/// A recorded current-state coalescence redirects later edits and deletions on every receiver.
+#[test]
+fn catalog_identity_decisions_survive_replay_edit_delete_and_new_receiver() {
+    let schema = identityHistorySchema();
+    let path = schema.stores[0].path.as_str();
+    let host = Arc::new(MemoryStorageHost::default());
+    let mut history = vec![
+        nativePreferenceOperation(
+            path,
+            vec![("entity_a", json!({"id":"a","name":"Same","value":0}))],
+            1,
+        ),
+        nativePreferenceOperation(
+            path,
+            vec![("entity_b", json!({"id":"b","name":"Same","value":0}))],
+            2,
+        ),
+    ];
+    let refs = crate::PreferenceMerge::applyOperations(
+        host.clone(),
+        &schema,
+        &[],
+        &history,
+        |_, _| true,
+        true,
+    )
+    .unwrap();
+    assert_eq!(
+        refs.get(&format!("{path}\u{001f}b")),
+        Some(&"a".to_string())
+    );
+    let aliases = SyncOperationStore::new(host.clone(), RUNTIME_SYNC_DIR_PATH)
+        .preferenceHistory()
+        .unwrap();
+    assert_eq!(aliases.len(), 1);
+    assert_eq!(aliases[0].operation, "alias");
+    history.extend(aliases);
+    history.push(nativePreferenceOperation(
+        path,
+        vec![("entity_b", json!({"id":"b","name":"Edited","value":7}))],
+        3,
+    ));
+    for target in [host.clone(), Arc::new(MemoryStorageHost::default())] {
+        for _ in 0..2 {
+            crate::PreferenceMerge::applyOperations(
+                target.clone(),
+                &schema,
+                &[],
+                &history,
+                |_, _| true,
+                true,
+            )
+            .unwrap();
+            let snapshot =
+                PreferencesDataStore::newNodeLocalWithStorage(target.clone(), path, false)
+                    .data()
+                    .unwrap();
+            assert_eq!(
+                snapshot.get(&stringPreferencesKey("entity_a")),
+                Some(&json!({"id":"a","name":"Edited","value":7}))
+            );
+            assert!(snapshot.get(&stringPreferencesKey("entity_b")).is_none());
+        }
+        let mut deletion = nativePreferenceOperation(path, vec![("entity_b", Value::Null)], 4);
+        deletion.operation = "delete".into();
+        crate::PreferenceMerge::applyOperations(
+            target.clone(),
+            &schema,
+            &history,
+            &[deletion],
+            |_, _| true,
+            true,
+        )
+        .unwrap();
+        let snapshot = PreferencesDataStore::newNodeLocalWithStorage(target, path, false)
+            .data()
+            .unwrap();
+        assert!(snapshot.get(&stringPreferencesKey("entity_a")).is_none());
+        assert!(snapshot.get(&stringPreferencesKey("entity_b")).is_none());
+    }
+}
+
+/// Invalid aliases are rejected before any preferences or identity decision is published.
+#[test]
+fn catalog_identity_alias_requires_declared_catalog_keys_and_transaction_semantics() {
+    let schema = identityHistorySchema();
+    let path = schema.stores[0].path.as_str();
+    let host = Arc::new(MemoryStorageHost::default());
+    let mut operation = nativePreferenceOperation(path, vec![("unrelated", json!("entity_a"))], 1);
+    operation.operation = "alias".into();
+    assert!(PreferencesSyncedEntry::fromOperation(&operation).is_err());
+    operation.semantics = crate::SyncOperationStore::SyncOperationSemantics::Transaction;
+    assert!(crate::PreferenceMerge::applyOperations(
+        host.clone(),
+        &schema,
+        &[],
+        &[operation],
+        |_, _| true,
+        true,
+    )
+    .is_err());
+    assert_eq!(host.writeCount(), 0);
+}
+
+/// A transport page cannot establish identity while the source's later edits are still in flight.
+#[test]
+fn catalog_merge_defers_identity_decisions_until_the_exchange_is_complete() {
+    let schema = identityHistorySchema();
+    let path = schema.stores[0].path.as_str();
+    let host = Arc::new(MemoryStorageHost::default());
+    let journal = SyncOperationStore::new(host.clone(), RUNTIME_SYNC_DIR_PATH);
+    let mut history = vec![
+        nativePreferenceOperation(
+            path,
+            vec![("entity_a", json!({"id":"a","name":"Same","value":0}))],
+            1,
+        ),
+        nativePreferenceOperation(
+            path,
+            vec![("entity_b", json!({"id":"b","name":"Same","value":0}))],
+            2,
+        ),
+    ];
+    let refs = crate::PreferenceMerge::applyOperations(
+        host.clone(),
+        &schema,
+        &[],
+        &history,
+        |_, _| true,
+        false,
+    )
+    .unwrap();
+    assert!(refs.is_empty());
+    assert!(journal.preferenceHistory().unwrap().is_empty());
+    history.push(nativePreferenceOperation(
+        path,
+        vec![("entity_b", json!({"id":"b","name":"Same","value":2}))],
+        3,
+    ));
+    let refs = crate::PreferenceMerge::applyOperations(
+        host.clone(),
+        &schema,
+        &[],
+        &history,
+        |_, _| true,
+        true,
+    )
+    .unwrap();
+    assert!(refs.is_empty());
+    let snapshot = PreferencesDataStore::newNodeLocalWithStorage(host, path, false)
+        .data()
+        .unwrap();
+    assert_eq!(
+        snapshot.get(&stringPreferencesKey("entity_a")).unwrap()["value"],
+        json!(0)
+    );
+    assert_eq!(
+        snapshot.get(&stringPreferencesKey("entity_b")).unwrap()["value"],
+        json!(2)
+    );
+    assert!(journal.preferenceHistory().unwrap().is_empty());
+}
+
+/// Isolates a failed owner until a later complete migration supersedes its earlier schema history.
+#[test]
+fn independent_preferences_catch_up_after_source_migration() {
+    use crate::PreferenceMerge::{PreferenceMergeSchema, applyIndependentOperations};
+    let host = Arc::new(MemoryStorageHost::default());
+    let failedPath = "runtime/config/preferences/failed-owner.preferences.json";
+    let healthyPath = "runtime/config/preferences/healthy-owner.preferences.json";
+    let failed = PreferencesDataStore::newNodeLocalWithStorage(host.clone(), failedPath, false);
+    let mut current = Preferences::default();
+    current.set(
+        &stringPreferencesKey(PREFERENCES_SCHEMA_VERSION_KEY_NAME),
+        4,
+    );
+    failed.replace(current).unwrap();
+    let mut old = nativePreferenceOperation(failedPath, vec![("removed", json!(true))], 1);
+    old.payload["schemaVersion"] = json!(2);
+    let healthy = nativePreferenceOperation(healthyPath, vec![("ready", json!(true))], 2);
+    let incoming = vec![old.clone(), healthy];
+    let outcomes = applyIndependentOperations(
+        host.clone(),
+        &PreferenceMergeSchema::default(),
+        &incoming,
+        &incoming,
+        |_, _| true,
+        true,
+    );
+    assert_eq!(
+        outcomes
+            .iter()
+            .filter(|outcome| outcome.result.is_err())
+            .count(),
+        1
+    );
+    assert_eq!(
+        outcomes
+            .iter()
+            .filter(|outcome| outcome.result.is_ok())
+            .count(),
+        1
+    );
+    assert_eq!(
+        PreferencesDataStore::newNodeLocalWithStorage(host.clone(), healthyPath, false)
+            .data()
+            .unwrap()
+            .get(&stringPreferencesKey("ready")),
+        Some(&json!(true))
+    );
+    assert!(
+        failed
+            .data()
+            .unwrap()
+            .get(&stringPreferencesKey("removed"))
+            .is_none()
+    );
+
+    let mut migrated = nativePreferenceOperation(failedPath, vec![("current", json!(true))], 3);
+    migrated.payload["schemaVersion"] = json!(4);
+    migrated.payload["migrationSnapshot"] = json!(true);
+    let mut concurrent = nativePreferenceOperation(failedPath, vec![("concurrent", json!(7))], 1);
+    concurrent.originDeviceId = "another-owner".into();
+    concurrent.opId = "another-owner:1".into();
+    concurrent.payload["schemaVersion"] = json!(4);
+    let history = vec![old.clone(), concurrent.clone(), migrated.clone()];
+    let outcomes = applyIndependentOperations(
+        host,
+        &PreferenceMergeSchema::default(),
+        &history,
+        &[old, concurrent, migrated],
+        |_, _| true,
+        true,
+    );
+    assert!(outcomes.iter().all(|outcome| outcome.result.is_ok()));
+    let data = failed.data().unwrap();
+    assert_eq!(
+        data.get(&stringPreferencesKey("current")),
+        Some(&json!(true))
+    );
+    assert_eq!(
+        data.get(&stringPreferencesKey("concurrent")),
+        Some(&json!(7))
+    );
+    assert!(data.get(&stringPreferencesKey("removed")).is_none());
+}
+
+/// Keeps reference-linked owners atomic while an unrelated owner continues materializing.
+#[test]
+fn failed_preference_dependency_blocks_only_its_connected_group() {
+    use crate::PreferenceMerge::*;
+    use operit_host_api::PluginStorage::{
+        StoragePreferencesMergeDescriptor, StoragePreferencesMergeKey,
+        StoragePreferencesMergeReference,
+    };
+    let host = Arc::new(MemoryStorageHost::default());
+    let mut schema = identityHistorySchema();
+    let target = schema.stores[0].path.clone();
+    let dependent = "runtime/config/preferences/dependent-owner.preferences.json";
+    let unrelated = "runtime/config/preferences/unrelated-owner.preferences.json";
+    schema.stores.push(PreferenceMergeStore {
+        path: dependent.into(),
+        encrypted: false,
+        merge: StoragePreferencesMergeDescriptor {
+            version: 1,
+            catalog: None,
+            projection: None,
+            references: vec![StoragePreferencesMergeReference {
+                key: StoragePreferencesMergeKey::Exact {
+                    key: "selection".into(),
+                },
+                path: vec![],
+                target: target.clone(),
+            }],
+        },
+    });
+    let targetStore = PreferencesDataStore::newNodeLocalWithStorage(host.clone(), &target, false);
+    let mut current = Preferences::default();
+    current.set(
+        &stringPreferencesKey(PREFERENCES_SCHEMA_VERSION_KEY_NAME),
+        4,
+    );
+    targetStore.replace(current).unwrap();
+    let mut old = nativePreferenceOperation(
+        &target,
+        vec![("entity_a", json!({"id":"a", "name":"A"}))],
+        1,
+    );
+    old.payload["schemaVersion"] = json!(2);
+    let incoming = vec![
+        old,
+        nativePreferenceOperation(dependent, vec![("selection", json!("a"))], 2),
+        nativePreferenceOperation(unrelated, vec![("ready", json!(true))], 3),
+    ];
+    let outcomes = applyIndependentOperations(
+        host.clone(),
+        &schema,
+        &incoming,
+        &incoming,
+        |_, _| true,
+        true,
+    );
+    let failed = outcomes
+        .iter()
+        .find(|outcome| outcome.result.is_err())
+        .unwrap();
+    assert!(failed.paths.contains(&target));
+    assert!(failed.paths.contains(dependent));
+    assert_eq!(failed.operations.len(), 2);
+    assert!(
+        PreferencesDataStore::newNodeLocalWithStorage(host.clone(), dependent, false)
+            .data()
+            .unwrap()
+            .get(&stringPreferencesKey("selection"))
+            .is_none()
+    );
+    assert_eq!(
+        PreferencesDataStore::newNodeLocalWithStorage(host, unrelated, false)
+            .data()
+            .unwrap()
+            .get(&stringPreferencesKey("ready")),
+        Some(&json!(true))
+    );
 }

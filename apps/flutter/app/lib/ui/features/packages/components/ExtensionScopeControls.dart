@@ -89,14 +89,25 @@ class ExtensionScopeAction extends StatelessWidget {
     required this.scope,
     required this.onMove,
     this.localMcp = false,
+    this.requiredScope,
   });
   final String scope;
   final VoidCallback onMove;
   final bool localMcp;
+  final String? requiredScope;
 
   /// Builds the portable move button or the immutable location label.
   @override
   Widget build(BuildContext context) {
+    if (requiredScope != null) {
+      return Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 8),
+        child: Text(
+          '仅${extensionScopeLabel(requiredScope!)}',
+          style: Theme.of(context).textTheme.labelSmall,
+        ),
+      );
+    }
     if (scope == 'builtin' || localMcp) {
       return Padding(
         padding: const EdgeInsets.symmetric(horizontal: 8),
@@ -136,8 +147,9 @@ class ScopedExtensionSliver<T> extends StatelessWidget {
     final grouped = <String, List<T>>{'space': [], 'device': [], 'builtin': []};
     for (final item in items) {
       final scope = scopes[identity(item)];
-      if (!grouped.containsKey(scope))
+      if (!grouped.containsKey(scope)) {
         throw StateError('扩展缺少有效的位置：${identity(item)}');
+      }
       grouped[scope]!.add(item);
     }
     return SliverMainAxisGroup(

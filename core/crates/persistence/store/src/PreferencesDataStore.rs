@@ -1546,23 +1546,59 @@ pub fn stringPreferencesKey(name: &str) -> PreferencesKey {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default)]
 /// In-memory representation of a preferences file.
 pub struct Preferences {
-    values: Arc<HashMap<String, String>>,
+    values: Arc<HashMap<String, Value>>,
+    pendingMutations: BTreeMap<String, PreferencesTransactionMutation>,
 }
 
+impl PartialEq for Preferences {
+    /// Compares persisted values independently of transient edit intentions.
+    fn eq(&self, other: &Self) -> bool {
+        self.values == other.values
+    }
+}
+
+impl Eq for Preferences {}
+
 impl Preferences {
+    /// Identifies the exact immutable snapshot, including intervening writes that restore old values.
+    pub(crate) fn sharesSnapshot(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.values, &other.values)
+    }
+
     /// Reads a preference value by key.
-    pub fn get(&self, key: &PreferencesKey) -> Option<&String> {
+    pub fn get(&self, key: &PreferencesKey) -> Option<&Value> {
         self.values.get(&key.name)
     }
 
+    /// Decodes one optional entry using its declared JSON type and rejects mismatches.
+    pub fn getTyped<T: serde::de::DeserializeOwned>(
+        &self,
+        key: &PreferencesKey,
+    ) -> Result<Option<T>, PreferencesDataStoreError> {
+        self.get(key)
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(Into::into)
+    }
+
     /// Updates a preference value and clones the shared map only when needed.
-    pub fn set(&mut self, key: &PreferencesKey, value: String) {
+    pub fn set(&mut self, key: &PreferencesKey, value: impl Into<Value>) {
+        let value = value.into();
         if self.values.get(&key.name) == Some(&value) {
             return;
         }
+        self.pendingMutations.insert(
+            key.name.clone(),
+            PreferencesTransactionMutation {
+                key: key.name.clone(),
+                operation: "set".into(),
+                value: value.clone(),
+            },
+        );
         Arc::make_mut(&mut self.values).insert(key.name.clone(), value);
     }
 
@@ -1571,7 +1607,114 @@ impl Preferences {
         if !self.values.contains_key(&key.name) {
             return;
         }
+        self.pendingMutations.insert(
+            key.name.clone(),
+            PreferencesTransactionMutation {
+                key: key.name.clone(),
+                operation: "delete".into(),
+                value: Value::Null,
+            },
+        );
         Arc::make_mut(&mut self.values).remove(&key.name);
+    }
+
+    /// Adds one integer delta and records the operation rather than an absolute replacement.
+    pub fn incrementInteger(
+        &mut self,
+        key: &PreferencesKey,
+        delta: i64,
+    ) -> Result<(), PreferencesDataStoreError> {
+        let current = match self.get(key) {
+            None => 0,
+            Some(value) => value.as_i64().ok_or_else(|| {
+                PreferencesDataStoreError::Message(
+                    "Integer increment requires an integer entry".into(),
+                )
+            })?,
+        };
+        let value = current.checked_add(delta).ok_or_else(|| {
+            PreferencesDataStoreError::Message("Preference integer overflow".into())
+        })?;
+        let mutation = match self.pendingMutations.get(&key.name) {
+            None => PreferencesTransactionMutation {
+                key: key.name.clone(),
+                operation: "increment".into(),
+                value: delta.into(),
+            },
+            Some(mutation) if mutation.operation == "increment" => {
+                let previous = mutation.value.as_i64().ok_or_else(|| {
+                    PreferencesDataStoreError::Message("Invalid pending increment".into())
+                })?;
+                let combined = previous.checked_add(delta).ok_or_else(|| {
+                    PreferencesDataStoreError::Message("Preference integer delta overflow".into())
+                })?;
+                PreferencesTransactionMutation {
+                    key: key.name.clone(),
+                    operation: "increment".into(),
+                    value: combined.into(),
+                }
+            }
+            Some(_) => PreferencesTransactionMutation {
+                key: key.name.clone(),
+                operation: "set".into(),
+                value: value.into(),
+            },
+        };
+        Arc::make_mut(&mut self.values).insert(key.name.clone(), value.into());
+        self.pendingMutations.insert(key.name.clone(), mutation);
+        Ok(())
+    }
+
+    /// Assigns one object field without replacing concurrent edits to other fields.
+    pub fn setObjectField(
+        &mut self,
+        key: &PreferencesKey,
+        field: &str,
+        value: Value,
+    ) -> Result<(), PreferencesDataStoreError> {
+        let mut object = match self.get(key) {
+            None => serde_json::Map::new(),
+            Some(value) => value.as_object().cloned().ok_or_else(|| {
+                PreferencesDataStoreError::Message(
+                    "Object field update requires an object entry".into(),
+                )
+            })?,
+        };
+        if object.get(field) == Some(&value) {
+            return Ok(());
+        }
+        object.insert(field.to_owned(), value.clone());
+        let pending = self.pendingMutations.get(&key.name);
+        let mutation = match pending {
+            _ if pending.is_none()
+                || pending.is_some_and(|mutation| mutation.operation == "patch_object") =>
+            {
+                let mut patch = match pending {
+                    None => PreferencesObjectPatch {
+                        set: BTreeMap::new(),
+                        delete: Vec::new(),
+                    },
+                    Some(mutation) => {
+                        serde_json::from_value::<PreferencesObjectPatch>(mutation.value.clone())?
+                    }
+                };
+                patch.delete.retain(|key| key != field);
+                patch.set.insert(field.to_owned(), value);
+                PreferencesTransactionMutation {
+                    key: key.name.clone(),
+                    operation: "patch_object".into(),
+                    value: serde_json::to_value(patch)?,
+                }
+            }
+            _ => PreferencesTransactionMutation {
+                key: key.name.clone(),
+                operation: "set".into(),
+                value: Value::Object(object.clone()),
+            },
+        };
+        Arc::make_mut(&mut self.values).insert(key.name.clone(), Value::Object(object));
+        self.pendingMutations.insert(key.name.clone(), mutation);
+        Ok(())
     }
 
     /// Checks whether a preference key exists.
@@ -1580,12 +1723,12 @@ impl Preferences {
     }
 
     /// Borrows entries without copying every serialized record for read-only scans.
-    pub fn iterEntries(&self) -> impl Iterator<Item = (&str, &str)> {
-        self.values.iter().map(|(key, value)| (key.as_str(), value.as_str()))
+    pub fn iterEntries(&self) -> impl Iterator<Item = (&str, &Value)> {
+        self.values.iter().map(|(key, value)| (key.as_str(), value))
     }
 
     /// Returns all preference entries as owned key-value pairs.
-    pub fn entries(&self) -> Vec<(String, String)> {
+    pub fn entries(&self) -> Vec<(String, Value)> {
         self.values
             .iter()
             .map(|(key, value)| (key.clone(), value.clone()))
@@ -1594,7 +1737,7 @@ impl Preferences {
 }
 
 impl Serialize for Preferences {
-    /// Serializes preferences as the existing flat JSON object.
+    /// Serializes preferences as a flat map of native JSON values.
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
@@ -1604,14 +1747,15 @@ impl Serialize for Preferences {
 }
 
 impl<'de> Deserialize<'de> for Preferences {
-    /// Deserializes the existing flat JSON object into a shared snapshot.
+    /// Deserializes a flat JSON value map without guessing string contents.
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: Deserializer<'de>,
     {
-        let values = HashMap::<String, String>::deserialize(deserializer)?;
+        let values = HashMap::<String, Value>::deserialize(deserializer)?;
         Ok(Self {
             values: Arc::new(values),
+            pendingMutations: BTreeMap::new(),
         })
     }
 }
@@ -1631,6 +1775,14 @@ where
     MutableStateFlow::new(initialValue)
 }
 
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+/// Carries independent object-field assignments and explicit deletions.
+struct PreferencesObjectPatch {
+    set: BTreeMap<String, Value>,
+    delete: Vec<String>,
+}
+
 #[derive(Clone)]
 /// File-backed preferences store with Flow-like observation and optional encryption.
 pub struct PreferencesDataStore {
@@ -1643,7 +1795,6 @@ pub struct PreferencesDataStore {
     changeSignal: Arc<PreferencesDataStoreChangeSignal>,
     sharedState: Arc<PreferencesDataStoreSharedState>,
     schema: Option<PreferencesSchema>,
-    structuredJsonSync: bool,
 }
 
 type PreferencesMigration =
@@ -1667,12 +1818,22 @@ impl CoreNodeStateStore {
     /// A raw host deletion would leave an identical later import cached and
     /// silently skip recreating the durable file. Failed deletion preserves cache.
     pub fn delete(&self) -> Result<(), PreferencesDataStoreError> {
-        let transaction = self.inner.sharedState.transaction.lock()
+        let transaction = self
+            .inner
+            .sharedState
+            .transaction
+            .lock()
             .expect("PreferencesDataStore transaction mutex must not be poisoned");
         if self.inner.storageHost.exists(&self.inner.storagePath)? {
-            self.inner.storageHost.delete(&self.inner.storagePath, false)?;
+            self.inner
+                .storageHost
+                .delete(&self.inner.storagePath, false)?;
         }
-        let mut loaded = self.inner.sharedState.preferences.lock()
+        let mut loaded = self
+            .inner
+            .sharedState
+            .preferences
+            .lock()
             .expect("PreferencesDataStore shared state mutex must not be poisoned");
         loaded.loaded = true;
         loaded.preferences = emptyPreferences();
@@ -1687,7 +1848,9 @@ impl CoreNodeStateStore {
     pub fn withSchema<F>(mut self, currentVersion: u32, migrate: F) -> Self
     where
         F: Fn(u32, &mut Preferences) -> Result<(), PreferencesDataStoreError>
-            + Send + Sync + 'static,
+            + Send
+            + Sync
+            + 'static,
     {
         self.inner = self.inner.withSchema(currentVersion, migrate);
         self
@@ -1721,6 +1884,18 @@ pub struct CoreNodeSecretStore {
 }
 
 impl CoreNodeSecretStore {
+    /// Declares the owning secret module's versioned migration.
+    pub fn withSchema<F>(mut self, currentVersion: u32, migrate: F) -> Self
+    where
+        F: Fn(u32, &mut Preferences) -> Result<(), PreferencesDataStoreError>
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.inner = self.inner.withSchema(currentVersion, migrate);
+        self
+    }
+
     /// Opens encrypted node-local secrets through the default runtime storage host.
     pub fn new(path: PathBuf) -> Self {
         let storageHost = defaultRuntimeStorageHost();
@@ -1795,17 +1970,51 @@ impl PreferencesSyncDescriptor {
     }
 }
 
+/// Returns the explicit historical payload version for operations written before native JSON.
+fn legacyPreferencePayloadVersion() -> u32 {
+    1
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 /// Carries one independently mergeable preference entry mutation.
 struct PreferencesSyncEntryPayload {
     storagePath: String,
     key: String,
-    value: Option<String>,
+    value: Value,
     encrypted: bool,
+    #[serde(default = "legacyPreferencePayloadVersion")]
+    formatVersion: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    schemaVersion: Option<u32>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    migrationSnapshot: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     jsonPath: Vec<PreferencesSyncJsonPathSegment>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     jsonMutation: Option<PreferencesSyncJsonMutation>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+/// Carries one complete entry mutation inside an atomic preference transaction.
+struct PreferencesTransactionMutation {
+    key: String,
+    operation: String,
+    value: Value,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+/// Carries all related entry changes committed by one local preference edit.
+struct PreferencesSyncTransactionPayload {
+    storagePath: String,
+    encrypted: bool,
+    formatVersion: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    schemaVersion: Option<u32>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    migrationSnapshot: bool,
+    entries: Vec<PreferencesTransactionMutation>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1813,17 +2022,32 @@ struct PreferencesSyncEntryPayload {
 pub struct PreferencesSyncedEntry {
     storagePath: String,
     encrypted: bool,
+    schemaVersion: Option<u32>,
+    formatVersion: u32,
     mutation: PreferencesSyncedMutation,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 enum PreferencesSyncedMutation {
+    Transaction(Vec<PreferencesSyncedMutation>),
+    AliasEntry {
+        key: String,
+        target: String,
+    },
     SetEntry {
         key: String,
-        value: String,
+        value: Value,
     },
     DeleteEntry {
         key: String,
+    },
+    IncrementEntry {
+        key: String,
+        delta: i64,
+    },
+    PatchObject {
+        key: String,
+        patch: PreferencesObjectPatch,
     },
     SetJson {
         key: String,
@@ -1836,6 +2060,22 @@ enum PreferencesSyncedMutation {
     },
 }
 
+impl PreferencesSyncedMutation {
+    /// Enumerates root entities without interpreting encoded string contents.
+    fn keys(&self) -> Vec<&str> {
+        match self {
+            Self::Transaction(mutations) => mutations.iter().flat_map(Self::keys).collect(),
+            Self::AliasEntry { key, target } => vec![key.as_str(), target.as_str()],
+            Self::SetEntry { key, .. }
+            | Self::DeleteEntry { key }
+            | Self::IncrementEntry { key, .. }
+            | Self::PatchObject { key, .. }
+            | Self::SetJson { key, .. }
+            | Self::DeleteJson { key, .. } => vec![key.as_str()],
+        }
+    }
+}
+
 impl PreferencesSyncedEntry {
     /// Validates and decodes one generic synchronization operation as a preferences mutation.
     #[allow(non_snake_case)]
@@ -1846,8 +2086,84 @@ impl PreferencesSyncedEntry {
                 operation.domain
             )));
         }
+        if operation.operation == "transaction" {
+            if operation.semantics != SyncOperationSemantics::Transaction {
+                return Err(PreferencesDataStoreError::Message(
+                    "Preference transactions require transaction semantics".into(),
+                ));
+            }
+            let payload: PreferencesSyncTransactionPayload =
+                serde_json::from_value(operation.payload.clone())?;
+            validatePluginPreferenceSyncPath(&payload.storagePath)?;
+            if payload.formatVersion != 2 || payload.entries.len() < 2 {
+                return Err(PreferencesDataStoreError::Message(
+                    "Invalid preference transaction version or entry count".into(),
+                ));
+            }
+            let mut mutations = Vec::new();
+            let mut keys = BTreeSet::new();
+            for entry in payload.entries {
+                if entry.operation == "alias"
+                    || entry.key == PREFERENCES_SCHEMA_VERSION_KEY_NAME
+                    || !keys.insert(entry.key.clone())
+                {
+                    return Err(PreferencesDataStoreError::Message(
+                        "Preference transactions must have unique business keys".into(),
+                    ));
+                }
+                let entryPayload = PreferencesSyncEntryPayload {
+                    storagePath: payload.storagePath.clone(),
+                    key: entry.key,
+                    value: entry.value,
+                    encrypted: payload.encrypted,
+                    formatVersion: 2,
+                    schemaVersion: payload.schemaVersion,
+                    migrationSnapshot: payload.migrationSnapshot,
+                    jsonPath: Vec::new(),
+                    jsonMutation: None,
+                };
+                mutations.push(decodePreferencesSyncedMutation(
+                    &entry.operation,
+                    &entryPayload,
+                )?);
+            }
+            let expected = serde_json::to_string(&(payload.storagePath.as_str(), keys))?;
+            if operation.entityId != expected {
+                return Err(PreferencesDataStoreError::Message(
+                    "Preference transaction identity does not match its entries".into(),
+                ));
+            }
+            return Ok(Self {
+                storagePath: payload.storagePath,
+                encrypted: payload.encrypted,
+                schemaVersion: payload.schemaVersion,
+                formatVersion: 2,
+                mutation: PreferencesSyncedMutation::Transaction(mutations),
+            });
+        }
         let payload: PreferencesSyncEntryPayload =
             serde_json::from_value(operation.payload.clone())?;
+        validatePluginPreferenceSyncPath(&payload.storagePath)?;
+        match payload.formatVersion {
+            1 => {}
+            2 => {
+                if payload.key == PREFERENCES_SCHEMA_VERSION_KEY_NAME {
+                    return Err(PreferencesDataStoreError::Message(
+                        "Schema metadata cannot be synchronized as a business entry".into(),
+                    ));
+                }
+                if !payload.jsonPath.is_empty() || payload.jsonMutation.is_some() {
+                    return Err(PreferencesDataStoreError::Message(
+                        "Native JSON preferences must synchronize complete entries".into(),
+                    ));
+                }
+            }
+            version => {
+                return Err(PreferencesDataStoreError::Message(format!(
+                    "Unsupported preference payload version: {version}"
+                )))
+            }
+        }
         let expectedEntityId =
             preferenceMutationEntityId(&payload.storagePath, &payload.key, &payload.jsonPath)?;
         if operation.entityId != expectedEntityId {
@@ -1855,12 +2171,98 @@ impl PreferencesSyncedEntry {
                 "preference sync entity id does not match its payload".to_string(),
             ));
         }
+        if matches!(operation.operation.as_str(), "increment" | "patch_object" | "alias")
+            && operation.semantics != SyncOperationSemantics::Transaction
+        {
+            return Err(PreferencesDataStoreError::Message(
+                "Preference deltas and aliases require transaction semantics".into(),
+            ));
+        }
         let mutation = decodePreferencesSyncedMutation(&operation.operation, &payload)?;
         Ok(Self {
             storagePath: payload.storagePath,
             encrypted: payload.encrypted,
+            schemaVersion: payload.schemaVersion,
+            formatVersion: payload.formatVersion,
             mutation,
         })
+    }
+
+    /// Exposes an immutable identity decision to the schema-validated catalog materializer.
+    pub(crate) fn identityAlias(&self) -> Option<(&str, &str)> {
+        match &self.mutation {
+            PreferencesSyncedMutation::AliasEntry { key, target } => Some((key, target)),
+            _ => None,
+        }
+    }
+
+    /// Records an identity decision before publishing its deduplicated snapshot.
+    pub(crate) fn appendIdentityAlias(
+        journal: &SyncOperationStore,
+        deviceId: &str,
+        path: &str,
+        encrypted: bool,
+        key: &str,
+        target: &str,
+    ) -> Result<(), PreferencesDataStoreError> {
+        journal.appendLocalOperation(
+            deviceId,
+            NewSyncOperation {
+                domain: "preferences".into(),
+                entityType: "entry".into(),
+                entityId: preferenceEntryEntityId(path, key)?,
+                operation: "alias".into(),
+                semantics: SyncOperationSemantics::Transaction,
+                payload: serde_json::to_value(PreferencesSyncEntryPayload {
+                    storagePath: path.into(),
+                    key: key.into(),
+                    value: Value::String(target.into()),
+                    encrypted,
+                    formatVersion: 2,
+                    schemaVersion: None,
+                    migrationSnapshot: false,
+                    jsonPath: Vec::new(),
+                    jsonMutation: None,
+                })?,
+            },
+        )?;
+        Ok(())
+    }
+
+    /// Returns the root entity keys affected by one validated operation.
+    pub(crate) fn keys(&self) -> Vec<&str> {
+        self.mutation.keys()
+    }
+
+    /// Rewrites complete root entries through a validated caller-owned identity mapping.
+    pub(crate) fn rewriteRootEntries<F>(
+        &mut self,
+        mut rewrite: F,
+    ) -> Result<(), PreferencesDataStoreError>
+    where
+        F: FnMut(&mut String, Option<&mut Value>) -> Result<(), PreferencesDataStoreError>,
+    {
+        /// Visits atomic root mutations without inspecting business fields.
+        fn visit<F>(
+            mutation: &mut PreferencesSyncedMutation,
+            rewrite: &mut F,
+        ) -> Result<(), PreferencesDataStoreError>
+        where
+            F: FnMut(&mut String, Option<&mut Value>) -> Result<(), PreferencesDataStoreError>,
+        {
+            match mutation {
+                PreferencesSyncedMutation::Transaction(entries) => {
+                    for entry in entries {
+                        visit(entry, rewrite)?;
+                    }
+                    Ok(())
+                }
+                PreferencesSyncedMutation::SetEntry { key, value } => rewrite(key, Some(value)),
+                PreferencesSyncedMutation::DeleteEntry { key } => rewrite(key, None),
+                _ => Ok(()),
+            }
+        }
+        visit(&mut self.mutation, &mut rewrite)
     }
 
     /// Returns the virtual storage path owning this preferences mutation.
@@ -1869,15 +2271,107 @@ impl PreferencesSyncedEntry {
         &self.storagePath
     }
 
+    /// Reports the validated storage encryption policy to the shared materializer.
+    pub(crate) fn encrypted(&self) -> bool {
+        self.encrypted
+    }
+
+    /// Filters decoded root mutations without interpreting the operation payload twice.
+    fn retainKeys<F>(&mut self, retain: &F) -> bool
+    where
+        F: Fn(&str, &str) -> bool,
+    {
+        let path = self.storagePath.as_str();
+        match &mut self.mutation {
+            PreferencesSyncedMutation::Transaction(mutations) => {
+                mutations
+                    .retain(|mutation| mutation.keys().into_iter().all(|key| retain(path, key)));
+                !mutations.is_empty()
+            }
+            mutation => mutation.keys().into_iter().all(|key| retain(path, key)),
+        }
+    }
+
     /// Applies this decoded mutation to one in-memory preferences snapshot.
-    fn apply(&self, preferences: &mut Preferences) -> Result<(), PreferencesDataStoreError> {
-        match &self.mutation {
+    pub(crate) fn apply(&self, preferences: &mut Preferences) -> Result<(), PreferencesDataStoreError> {
+        if self.formatVersion == 1 && PreferencesDataStore::readSchemaVersion(preferences)? > 0 {
+            return Err(PreferencesDataStoreError::Message("Legacy preference payload cannot be applied to a migrated owner; migrate the source node before synchronizing".into()));
+        }
+        if let Some(version) = self.schemaVersion {
+            let current = PreferencesDataStore::readSchemaVersion(preferences)?;
+            if current != version {
+                let keys = self.keys().into_iter().collect::<BTreeSet<_>>();
+                if current > version
+                    || preferences.iterEntries().any(|(key, _)| {
+                        key != PREFERENCES_SCHEMA_VERSION_KEY_NAME && !keys.contains(key)
+                    })
+                {
+                    return Err(PreferencesDataStoreError::Message(format!("Preference schema mismatch: path={}, local {current}, incoming {version}; synchronize the owner's complete migration first", self.storagePath)));
+                }
+                preferences.set(&PreferencesDataStore::schemaVersionKey(), version);
+            }
+        }
+        self.applyMutation(&self.mutation, preferences)
+            .map_err(|error| PreferencesDataStoreError::Message(format!("{}: {error}", self.storagePath)))
+    }
+
+    /// Stages every mutation in an atomic operation before the snapshot is persisted.
+    fn applyMutation(
+        &self,
+        mutation: &PreferencesSyncedMutation,
+        preferences: &mut Preferences,
+    ) -> Result<(), PreferencesDataStoreError> {
+        match mutation {
+            PreferencesSyncedMutation::AliasEntry { .. } => Err(PreferencesDataStoreError::Message(
+                "Identity aliases require a declared catalog materializer".into(),
+            )),
+            PreferencesSyncedMutation::Transaction(mutations) => {
+                for mutation in mutations {
+                    self.applyMutation(mutation, preferences)?;
+                }
+                Ok(())
+            }
             PreferencesSyncedMutation::SetEntry { key, value } => {
                 preferences.set(&stringPreferencesKey(key), value.clone());
                 Ok(())
             }
             PreferencesSyncedMutation::DeleteEntry { key } => {
                 preferences.remove(&stringPreferencesKey(key));
+                Ok(())
+            }
+            PreferencesSyncedMutation::IncrementEntry { key, delta } => {
+                let key = stringPreferencesKey(key);
+                let current = match preferences.get(&key) {
+                    None => 0,
+                    Some(value) => value.as_i64().ok_or_else(|| {
+                        PreferencesDataStoreError::Message(
+                            "Integer delta requires an integer entry".into(),
+                        )
+                    })?,
+                };
+                let value = current.checked_add(*delta).ok_or_else(|| {
+                    PreferencesDataStoreError::Message("Preference integer overflow".into())
+                })?;
+                preferences.set(&key, value);
+                Ok(())
+            }
+            PreferencesSyncedMutation::PatchObject { key, patch } => {
+                let key = stringPreferencesKey(key);
+                let mut object = match preferences.get(&key) {
+                    None => serde_json::Map::new(),
+                    Some(value) => value.as_object().cloned().ok_or_else(|| {
+                        PreferencesDataStoreError::Message(
+                            "Object patch requires an object entry".into(),
+                        )
+                    })?,
+                };
+                for key in &patch.delete {
+                    object.remove(key);
+                }
+                for (key, value) in &patch.set {
+                    object.insert(key.clone(), value.clone());
+                }
+                preferences.set(&key, Value::Object(object));
                 Ok(())
             }
             PreferencesSyncedMutation::SetJson { key, path, value } => {
@@ -1914,13 +2408,6 @@ enum PreferencesSyncJsonPathSegment {
 enum PreferencesSyncJsonMutation {
     Set(Value),
     Delete,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-/// Carries one JSON mutation produced by structural comparison.
-struct PreferencesStructuredJsonMutation {
-    path: Vec<PreferencesSyncJsonPathSegment>,
-    value: Option<Value>,
 }
 
 struct PreferencesDataStoreChangeSignal {
@@ -2056,7 +2543,6 @@ impl PreferencesDataStore {
             changeSignal,
             sharedState,
             schema: None,
-            structuredJsonSync: false,
         }
     }
 
@@ -2096,7 +2582,6 @@ impl PreferencesDataStore {
             changeSignal,
             sharedState,
             schema: None,
-            structuredJsonSync: false,
         }
     }
 
@@ -2113,13 +2598,6 @@ impl PreferencesDataStore {
             currentVersion,
             migrate: Arc::new(migrate),
         });
-        self
-    }
-
-    #[allow(non_snake_case)]
-    /// Enables recursive JSON-field synchronization for values changed in this store.
-    pub fn withStructuredJsonSync(mut self) -> Self {
-        self.structuredJsonSync = true;
         self
     }
 
@@ -2153,6 +2631,140 @@ impl PreferencesDataStore {
         Self::applySyncedPreferencesWithStorage(storageHost, entries)
     }
 
+    /// Decodes, validates and orders immutable preference operations for every materialization path.
+    pub(crate) fn orderedSyncedEntries<F>(
+        history: &[SyncOperation],
+        incoming: &[SyncOperation],
+        retain: F,
+    ) -> Result<Vec<PreferencesSyncedEntry>, PreferencesDataStoreError>
+    where
+        F: Fn(&str, &str) -> bool,
+    {
+        let batch = Self::prepareSyncedEntries(history, incoming)?;
+        Self::filterSyncedEntries(&batch, retain)
+    }
+
+    /// Decodes each immutable operation once and orders the prepared batch for shared consumers.
+    pub(crate) fn prepareSyncedEntries<'a>(
+        history: &'a [SyncOperation],
+        incoming: &'a [SyncOperation],
+    ) -> Result<Vec<(&'a SyncOperation, PreferencesSyncedEntry)>, PreferencesDataStoreError> {
+        let incomingEntries = incoming.iter().map(|operation| {
+            PreferencesSyncedEntry::fromOperation(operation).map(|entry| (operation, entry))
+        }).collect::<Result<Vec<_>, _>>()?;
+        let touchedPaths = incomingEntries.iter().map(|(_, entry)| entry.storagePath.clone())
+            .collect::<BTreeSet<_>>();
+        let historicalEntries = history.iter().map(|operation| {
+            PreferencesSyncedEntry::fromOperation(operation).map(|entry| (operation, entry))
+        });
+        let mut operations = BTreeMap::new();
+        for candidate in historicalEntries.chain(incomingEntries.into_iter().map(Ok)) {
+            let (operation, entry) = candidate?;
+            if !touchedPaths.contains(&entry.storagePath) { continue; }
+            if let Some(existing) = operations.insert(operation.opId.as_str(), (operation, entry)) {
+                if existing.0 != operation {
+                    return Err(PreferencesDataStoreError::Message("Conflicting immutable preference operation".into()));
+                }
+            }
+        }
+        let mut ordered = operations.into_values().collect::<Vec<_>>();
+        ordered.sort_by(|left, right| {
+            crate::SyncOperationStore::SyncOperationOrder::fromOperation(left.0)
+                .cmp(&crate::SyncOperationStore::SyncOperationOrder::fromOperation(right.0))
+        });
+        Ok(ordered)
+    }
+
+    /// Selects retained keys and applicable schema versions from an already ordered batch.
+    pub(crate) fn filterSyncedEntries<F>(
+        batch: &[(&SyncOperation, PreferencesSyncedEntry)],
+        retain: F,
+    ) -> Result<Vec<PreferencesSyncedEntry>, PreferencesDataStoreError>
+    where
+        F: Fn(&str, &str) -> bool,
+    {
+        let operations = batch.iter().filter_map(|(operation, entry)| {
+            let mut entry = entry.clone();
+            entry.retainKeys(&retain).then_some((*operation, entry))
+        }).collect::<Vec<_>>();
+        // A complete owner migration replaces its source's earlier history, including removed keys.
+        let mut migrationSequences = BTreeMap::<(String, String), i64>::new();
+        for (operation, entry) in &operations {
+            if operation.payload.get("migrationSnapshot").and_then(Value::as_bool) == Some(true) {
+                migrationSequences.entry((operation.originDeviceId.clone(), entry.storagePath.clone()))
+                    .and_modify(|sequence| *sequence = (*sequence).max(operation.sequence))
+                    .or_insert(operation.sequence);
+            }
+        }
+        let operations = operations.into_iter().filter(|(operation, entry)| {
+            entry.identityAlias().is_some() || !migrationSequences.get(&(operation.originDeviceId.clone(), entry.storagePath.clone()))
+                .is_some_and(|sequence| operation.sequence < *sequence)
+        }).collect::<Vec<_>>();
+        let mut schemaVersions: BTreeMap<(&str, &str), u32> = BTreeMap::new();
+        let mut nativeVersions: BTreeMap<
+            (&str, &str),
+            crate::SyncOperationStore::SyncOperationOrder,
+        > = BTreeMap::new();
+        for (operation, entry) in &operations {
+            if let Some(version) = entry.schemaVersion {
+                for key in entry.keys() {
+                    schemaVersions
+                        .entry((entry.storagePath.as_str(), key))
+                        .and_modify(|current: &mut u32| *current = (*current).max(version))
+                        .or_insert(version);
+                }
+            }
+
+            if entry.formatVersion == 2 {
+                for key in entry.keys() {
+                    let identity = (entry.storagePath.as_str(), key);
+                    let order =
+                        crate::SyncOperationStore::SyncOperationOrder::fromOperation(operation);
+                    nativeVersions
+                        .entry(identity)
+                        .and_modify(
+                            |existing: &mut crate::SyncOperationStore::SyncOperationOrder| {
+                                *existing = existing.clone().max(order.clone())
+                            },
+                        )
+                        .or_insert(order);
+                }
+            }
+        }
+        let mut ordered = Vec::new();
+        for (operation, entry) in &operations {
+            if entry.formatVersion != 2 {
+                if entry.keys().contains(&PREFERENCES_SCHEMA_VERSION_KEY_NAME) {
+                    continue;
+                }
+                let order = crate::SyncOperationStore::SyncOperationOrder::fromOperation(operation);
+                let mut superseded = false;
+                for key in entry.keys() {
+                    if let Some(native) = nativeVersions.get(&(entry.storagePath.as_str(), key)) {
+                        if order > *native {
+                            return Err(PreferencesDataStoreError::Message("Legacy preference operation follows a native migration; migrate the source node before synchronizing".into()));
+                        }
+                        superseded = true;
+                    }
+                }
+                if superseded {
+                    continue;
+                }
+            }
+            if let Some(version) = entry.schemaVersion {
+                if entry.keys().iter().all(|key| {
+                    schemaVersions
+                        .get(&(entry.storagePath.as_str(), *key))
+                        .is_some_and(|latest| *latest > version)
+                }) {
+                    continue;
+                }
+            }
+            ordered.push((operation, entry));
+        }
+        Ok(ordered.into_iter().map(|(_, entry)| entry.clone()).collect())
+    }
+
     /// Validates every preferences file in one sync batch before writing any of
     /// them, then publishes their cached snapshots before notifying observers.
     /// Validation errors cannot leave a new model binding without its profiles.
@@ -2164,16 +2776,36 @@ impl PreferencesDataStore {
         entries: &[PreferencesSyncedEntry],
     ) -> Result<(), PreferencesDataStoreError> {
         let batchesByPath = preferencesSyncBatchesByPath(entries)?;
-        // Stable path order prevents deadlocks between concurrent sync batches.
-        let stores = batchesByPath
-            .values()
-            .map(|entries| {
-                let first = &entries[0];
-                Self::newNodeLocalWithStorage(
-                    storageHost.clone(),
-                    first.storagePath.clone(),
-                    first.encrypted,
-                )
+        let policies = batchesByPath
+            .iter()
+            .map(|(path, entries)| (path.to_string(), entries[0].encrypted))
+            .collect();
+        Self::materializeSyncedSnapshots(storageHost, policies, |snapshots| {
+            for entry in entries {
+                let preferences = snapshots.get_mut(entry.storagePath()).ok_or_else(|| {
+                    PreferencesDataStoreError::Message(
+                        "Validated preference store is missing".into(),
+                    )
+                })?;
+                entry.apply(preferences)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Locks stores in path order, validates all snapshots and publishes changes after the batch commits.
+    pub(crate) fn materializeSyncedSnapshots<R, F>(
+        storageHost: Arc<dyn RuntimeStorageHost>,
+        policies: BTreeMap<String, bool>,
+        materialize: F,
+    ) -> Result<R, PreferencesDataStoreError>
+    where
+        F: FnOnce(&mut BTreeMap<String, Preferences>) -> Result<R, PreferencesDataStoreError>,
+    {
+        let stores = policies
+            .iter()
+            .map(|(path, encrypted)| {
+                Self::newNodeLocalWithStorage(storageHost.clone(), path.clone(), *encrypted)
             })
             .collect::<Vec<_>>();
         let transactions = stores
@@ -2186,41 +2818,39 @@ impl PreferencesDataStore {
                     .expect("PreferencesDataStore transaction mutex must not be poisoned")
             })
             .collect::<Vec<_>>();
-        // Preparation is side-effect free: a malformed delta aborts the whole
-        // preferences batch before bindings or provider profiles are written.
-        let snapshots = stores
-            .iter()
-            .zip(batchesByPath.values())
-            .map(|(store, entries)| store.prepareSyncedSnapshotUnlocked(entries))
-            .collect::<Result<Vec<_>, _>>()?;
-        for (store, snapshot) in stores.iter().zip(&snapshots) {
-            if let Some(preferences) = snapshot {
-                store.commitSyncedSnapshotUnlocked(preferences)?;
+        let mut previous = BTreeMap::new();
+        for (path, store) in policies.keys().zip(&stores) {
+            store.loadUnlocked()?;
+            previous.insert(
+                path.clone(),
+                store
+                    .loadedPreferences()
+                    .expect("PreferencesDataStore must be loaded before sync validation"),
+            );
+        }
+        let mut snapshots = previous.clone();
+        let result = materialize(&mut snapshots)?;
+        for snapshot in snapshots.values_mut() {
+            snapshot.pendingMutations.clear();
+        }
+        if snapshots.keys().ne(previous.keys()) {
+            return Err(PreferencesDataStoreError::Message(
+                "Preference materialization changed the declared store set".into(),
+            ));
+        }
+        let mut changed = Vec::new();
+        for (path, store) in policies.keys().zip(&stores) {
+            let snapshot = &snapshots[path];
+            if snapshot != &previous[path] {
+                store.commitSyncedSnapshotUnlocked(snapshot)?;
+                changed.push(store);
             }
         }
         drop(transactions);
-        for (store, snapshot) in stores.iter().zip(&snapshots) {
-            if snapshot.is_some() {
-                store.notifyChanged();
-            }
+        for store in changed {
+            store.notifyChanged();
         }
-        Ok(())
-    }
-
-    /// Builds a changed snapshot while the caller holds this file's transaction lock.
-    fn prepareSyncedSnapshotUnlocked(
-        &self,
-        entries: &[&PreferencesSyncedEntry],
-    ) -> Result<Option<Preferences>, PreferencesDataStoreError> {
-        self.loadUnlocked()?;
-        let previous = self
-            .loadedPreferences()
-            .expect("PreferencesDataStore must be loaded before sync validation");
-        let mut next = previous.clone();
-        for entry in entries {
-            entry.apply(&mut next)?;
-        }
-        Ok((next != previous).then_some(next))
+        Ok(result)
     }
 
     /// Persists and caches one prepared snapshot, without notifying observers yet.
@@ -2312,6 +2942,12 @@ impl PreferencesDataStore {
         if !self.migratePreferencesToCurrentSchema(&mut preferences)? {
             return Ok(());
         }
+        if currentPreferences
+            .iterEntries()
+            .any(|(key, _)| key != PREFERENCES_SCHEMA_VERSION_KEY_NAME)
+        {
+            self.recordSyncOperationsInternal(&currentPreferences, &preferences, true, true)?;
+        }
         self.writeStoredPreferencesUnlocked(&preferences)?;
         let mut loaded = self
             .sharedState
@@ -2347,26 +2983,31 @@ impl PreferencesDataStore {
             (schema.migrate)(version, preferences)?;
             version += 1;
         }
-        preferences.set(&Self::schemaVersionKey(), schema.currentVersion.to_string());
+        preferences.set(&Self::schemaVersionKey(), schema.currentVersion);
         Ok(true)
     }
 
     #[allow(non_snake_case)]
     /// Reads the schema version stored in a preferences snapshot, treating legacy files as version zero.
-    fn readSchemaVersion(preferences: &Preferences) -> Result<u32, PreferencesDataStoreError> {
+    pub(crate) fn readSchemaVersion(preferences: &Preferences) -> Result<u32, PreferencesDataStoreError> {
         let Some(value) = preferences.get(&Self::schemaVersionKey()) else {
             return Ok(0);
         };
-        value
-            .parse::<u32>()
-            .map_err(|_| PreferencesDataStoreError::InvalidSchemaVersion {
-                value: value.clone(),
-            })
+        let decoded = match value {
+            Value::String(version) => version.parse::<u32>().ok(),
+            Value::Number(version) => version
+                .as_u64()
+                .and_then(|version| u32::try_from(version).ok()),
+            _ => None,
+        };
+        decoded.ok_or_else(|| PreferencesDataStoreError::InvalidSchemaVersion {
+            value: value.to_string(),
+        })
     }
 
     #[allow(non_snake_case)]
     /// Returns the reserved key used to persist a preferences schema version.
-    fn schemaVersionKey() -> PreferencesKey {
+    pub(crate) fn schemaVersionKey() -> PreferencesKey {
         stringPreferencesKey(PREFERENCES_SCHEMA_VERSION_KEY_NAME)
     }
 
@@ -2486,6 +3127,7 @@ impl PreferencesDataStore {
             .loadedPreferences()
             .expect("PreferencesDataStore must be loaded before editing");
         let mut preferences = currentPreferences.clone();
+        preferences.pendingMutations.clear();
         let result = transform(&mut preferences)?;
         if Arc::ptr_eq(&preferences.values, &currentPreferences.values) {
             return Ok(result);
@@ -2500,6 +3142,7 @@ impl PreferencesDataStore {
             self.writeStoredPreferencesUnlocked(&preferences)
                 .map_err(E::from)?;
         }
+        preferences.pendingMutations.clear();
         let mut loaded = self
             .sharedState
             .preferences
@@ -2520,7 +3163,9 @@ impl PreferencesDataStore {
             .expect("PreferencesDataStore transaction mutex must not be poisoned");
         self.loadUnlocked()?;
         self.migrateSchemaUnlocked()?;
-        self.migratePreferencesToCurrentSchema(&mut preferences)?;
+        if let Some(schema) = &self.schema {
+            preferences.set(&Self::schemaVersionKey(), schema.currentVersion);
+        }
         let currentPreferences = self
             .loadedPreferences()
             .expect("PreferencesDataStore must be loaded before replacement");
@@ -2544,19 +3189,38 @@ impl PreferencesDataStore {
     /// Failed metadata writes leave the previous complete record/cache intact;
     /// retry reuses matching durable entity-state operations before publication.
     #[allow(non_snake_case)]
-    pub fn replaceRecoverably(&self, mut preferences: Preferences) -> Result<(), PreferencesDataStoreError> {
-        let _transaction = self.sharedState.transaction.lock()
+    pub fn replaceRecoverably(
+        &self,
+        mut preferences: Preferences,
+    ) -> Result<(), PreferencesDataStoreError> {
+        let _transaction = self
+            .sharedState
+            .transaction
+            .lock()
             .expect("PreferencesDataStore transaction mutex must not be poisoned");
         self.loadUnlocked()?;
-        self.migratePreferencesToCurrentSchema(&mut preferences)?;
-        let current = self.loadedPreferences().expect("PreferencesDataStore must be loaded before replacement");
+        // Validate/migrate in memory. Publishing a schema-only intermediate
+        // file would leave a broken Space record if the complete write fails.
+        let mut migrated = self.loadedPreferences().expect("replacement snapshot loaded");
+        self.migratePreferencesToCurrentSchema(&mut migrated)?;
+        if let Some(schema) = &self.schema {
+            preferences.set(&Self::schemaVersionKey(), schema.currentVersion);
+        }
+        let current = self
+            .loadedPreferences()
+            .expect("PreferencesDataStore must be loaded before replacement");
         // Recheck the complete snapshot, including after reboot with a partially
         // persisted journal. Identical entries reuse their existing operation.
-        self.recordSyncOperationsInternal(&current, &preferences, true)?;
-        self.recordSyncOperationsInternal(&emptyPreferences(), &preferences, true)?;
-        if current == preferences { return Ok(()); }
+        self.recordSyncOperationsInternal(&current, &preferences, true, false)?;
+
+        if current == preferences {
+            return Ok(());
+        }
         self.writeStoredPreferencesUnlocked(&preferences)?;
-        let mut loaded = self.sharedState.preferences.lock()
+        let mut loaded = self
+            .sharedState
+            .preferences
+            .lock()
             .expect("PreferencesDataStore shared state mutex must not be poisoned");
         loaded.loaded = true;
         loaded.preferences = preferences;
@@ -2586,30 +3250,27 @@ impl PreferencesDataStore {
         previous: &Preferences,
         preferences: &Preferences,
     ) -> Result<(), PreferencesDataStoreError> {
+        let schemaChanged = Self::readSchemaVersion(previous)? != Self::readSchemaVersion(preferences)?;
+        self.recordSyncOperationsInternal(previous, preferences, false, schemaChanged)?;
         self.writeStoredPreferencesUnlocked(preferences)?;
-        self.recordSyncOperations(previous, preferences)?;
         Ok(())
     }
 
     #[allow(non_snake_case)]
-    /// Records independently mergeable mutations for every changed preference key.
-    fn recordSyncOperations(
+    /// Records an edit as one operation while keeping unrelated entity edits independently mergeable.
+    fn recordSyncOperationsInternal(
         &self,
         previous: &Preferences,
         preferences: &Preferences,
+        recoverable: bool,
+        fullSnapshot: bool,
     ) -> Result<(), PreferencesDataStoreError> {
-        self.recordSyncOperationsInternal(previous, preferences, false)
-    }
-
-    #[allow(non_snake_case)]
-    fn recordSyncOperationsInternal(&self, previous: &Preferences, preferences: &Preferences, recoverable: bool) -> Result<(), PreferencesDataStoreError> {
         let Some(syncOperationStore) = &self.syncOperationStore else {
             return Ok(());
         };
         let Some(descriptor) = &self.syncDescriptor else {
             return Ok(());
         };
-        let deviceId = syncOperationStore.localDeviceId()?;
         let previousEntries = previous.entries().into_iter().collect::<BTreeMap<_, _>>();
         let nextEntries = preferences
             .entries()
@@ -2620,112 +3281,101 @@ impl PreferencesDataStore {
             .chain(nextEntries.keys())
             .cloned()
             .collect::<BTreeSet<_>>();
-        let schemaVersionChanged = keys.remove(PREFERENCES_SCHEMA_VERSION_KEY_NAME);
-        for key in keys
+        keys.remove(PREFERENCES_SCHEMA_VERSION_KEY_NAME);
+        let changed = keys
             .into_iter()
-            .chain(schemaVersionChanged.then(|| PREFERENCES_SCHEMA_VERSION_KEY_NAME.to_string()))
-        {
-            let previousValue = previousEntries.get(&key);
-            let nextValue = nextEntries.get(&key);
-            if previousValue == nextValue {
-                continue;
+            .filter(|key| fullSnapshot || previousEntries.get(key) != nextEntries.get(key))
+            .collect::<Vec<_>>();
+        if changed.is_empty() {
+            return Ok(());
+        }
+        let deviceId = syncOperationStore.localDeviceId()?;
+        let entries = changed
+            .iter()
+            .map(|key| Self::entryMutation(key, preferences, fullSnapshot))
+            .collect::<Result<Vec<_>, _>>()?;
+        let schemaVersion = match Self::readSchemaVersion(preferences)? {
+            0 => None,
+            version => Some(version),
+        };
+        let mutation = if entries.len() == 1 {
+            let entry = entries
+                .into_iter()
+                .next()
+                .expect("one changed preference entry");
+            let semantics = if matches!(entry.operation.as_str(), "increment" | "patch_object") {
+                SyncOperationSemantics::Transaction
+            } else {
+                SyncOperationSemantics::EntityState
+            };
+            NewSyncOperation {
+                domain: descriptor.domain.clone(),
+                entityType: descriptor.entityType.clone(),
+                entityId: preferenceMutationEntityId(&descriptor.storagePath, &entry.key, &[])?,
+                operation: entry.operation,
+                semantics,
+                payload: serde_json::to_value(PreferencesSyncEntryPayload {
+                    storagePath: descriptor.storagePath.clone(),
+                    key: entry.key,
+                    value: entry.value,
+                    encrypted: self.encryption.is_some(),
+                    formatVersion: 2,
+                    schemaVersion,
+                    migrationSnapshot: fullSnapshot,
+                    jsonPath: Vec::new(),
+                    jsonMutation: None,
+                })?,
             }
-            if self.structuredJsonSync {
-                if let (Some(previousValue), Some(nextValue)) = (previousValue, nextValue) {
-                    let previousJson: Value = serde_json::from_str(previousValue)?;
-                    let nextJson: Value = serde_json::from_str(nextValue)?;
-                    let mutations = structuredJsonMutations(&previousJson, &nextJson);
-                    if !mutations.is_empty()
-                        && mutations.iter().all(|mutation| !mutation.path.is_empty())
-                    {
-                        for mutation in mutations {
-                            self.appendPreferenceSyncOperation(
-                                syncOperationStore,
-                                descriptor,
-                                &deviceId,
-                                &key,
-                                None,
-                                mutation.path,
-                                mutation.value,
-                                recoverable,
-                            )?;
-                        }
-                        continue;
-                    }
-                }
+        } else {
+            NewSyncOperation {
+                domain: descriptor.domain.clone(),
+                entityType: descriptor.entityType.clone(),
+                entityId: serde_json::to_string(&(descriptor.storagePath.as_str(), &changed))?,
+                operation: "transaction".into(),
+                semantics: SyncOperationSemantics::Transaction,
+                payload: serde_json::to_value(PreferencesSyncTransactionPayload {
+                    storagePath: descriptor.storagePath.clone(),
+                    encrypted: self.encryption.is_some(),
+                    formatVersion: 2,
+                    schemaVersion,
+                    migrationSnapshot: fullSnapshot,
+                    entries,
+                })?,
             }
-            self.appendPreferenceSyncOperation(
-                syncOperationStore,
-                descriptor,
-                &deviceId,
-                &key,
-                nextValue.cloned(),
-                Vec::new(),
-                None,
-                recoverable,
-            )?;
+        };
+        if recoverable {
+            if mutation.operation == "transaction" {
+                syncOperationStore
+                    .appendLocalPreferencesTransactionIfChanged(&deviceId, mutation)?;
+            } else {
+                syncOperationStore.appendLocalStateIfChanged(&deviceId, mutation)?;
+            }
+        } else {
+            syncOperationStore.appendLocalOperation(&deviceId, mutation)?;
         }
         Ok(())
     }
 
-    #[allow(non_snake_case)]
-    /// Appends one entry-level or structured JSON preferences operation.
-    fn appendPreferenceSyncOperation(
-        &self,
-        syncOperationStore: &SyncOperationStore,
-        descriptor: &PreferencesSyncDescriptor,
-        deviceId: &str,
+    /// Encodes explicit edit intentions while migration snapshots publish complete root values.
+    fn entryMutation(
         key: &str,
-        value: Option<String>,
-        jsonPath: Vec<PreferencesSyncJsonPathSegment>,
-        jsonValue: Option<Value>,
-        recoverable: bool,
-    ) -> Result<(), PreferencesDataStoreError> {
-        let structured = !jsonPath.is_empty();
-        let jsonMutation = if structured {
-            if value.is_some() {
-                return Err(PreferencesDataStoreError::Message(
-                    "structured preference operation must not include an entry value".to_string(),
-                ));
+        preferences: &Preferences,
+        fullSnapshot: bool,
+    ) -> Result<PreferencesTransactionMutation, PreferencesDataStoreError> {
+        if !fullSnapshot {
+            if let Some(mutation) = preferences.pendingMutations.get(key) {
+                return Ok(mutation.clone());
             }
-            Some(match jsonValue {
-                Some(value) => PreferencesSyncJsonMutation::Set(value),
-                None => PreferencesSyncJsonMutation::Delete,
-            })
-        } else {
-            if jsonValue.is_some() {
-                return Err(PreferencesDataStoreError::Message(
-                    "preference entry operation must not include a structured JSON value"
-                        .to_string(),
-                ));
-            }
-            None
-        };
-        let operation = if value.is_some()
-            || matches!(&jsonMutation, Some(PreferencesSyncJsonMutation::Set(_)))
-        {
-            "set"
-        } else {
-            "delete"
-        };
-        let mutation = NewSyncOperation {
-                domain: descriptor.domain.clone(),
-                entityType: descriptor.entityType.clone(),
-                entityId: preferenceMutationEntityId(&descriptor.storagePath, key, &jsonPath)?,
-                operation: operation.to_string(),
-                semantics: SyncOperationSemantics::EntityState,
-                payload: serde_json::to_value(PreferencesSyncEntryPayload {
-                    storagePath: descriptor.storagePath.clone(),
-                    key: key.to_string(),
-                    value,
-                    encrypted: self.encryption.is_some(),
-                    jsonPath,
-                    jsonMutation,
-                })?,
-            };
-        if recoverable { syncOperationStore.appendLocalStateIfChanged(deviceId, mutation)?; }
-        else { syncOperationStore.appendLocalOperation(deviceId, mutation)?; }
-        Ok(())
+        }
+        let value = preferences.get(&stringPreferencesKey(key));
+        Ok(PreferencesTransactionMutation {
+            key: key.to_owned(),
+            operation: if value.is_some() { "set" } else { "delete" }.into(),
+            value: match value {
+                Some(value) => value.clone(),
+                None => Value::Null,
+            },
+        })
     }
 
     #[allow(non_snake_case)]
@@ -2739,6 +3389,8 @@ impl PreferencesDataStore {
         self.changeSignal.changed.notify_all();
         drop(version);
         notifyPreferencesDataStoreSubscribers(&self.changeSignal);
+        // Wake host SDK observers after publishing the new cache, including native edits and replay.
+        crate::SyncOperationStore::publishSyncMutation();
     }
 }
 
@@ -2747,17 +3399,13 @@ fn classifyStoredEncryptedPreferences(
     content: &[u8],
 ) -> Result<StoredEncryptedPreferences, PreferencesDataStoreError> {
     let value: serde_json::Value = serde_json::from_slice(content)?;
-    let isLegacyPlaintext = value
-        .as_object()
-        .map(|object| object.values().all(serde_json::Value::is_string))
-        .unwrap_or(false);
-    if isLegacyPlaintext {
-        return Ok(StoredEncryptedPreferences::LegacyPlaintext(
-            serde_json::from_value(value)?,
+    if value.get("format").and_then(Value::as_str) == Some("operit.preferences.encrypted") {
+        return Ok(StoredEncryptedPreferences::EncryptedEnvelope(
+            content.to_vec(),
         ));
     }
-    Ok(StoredEncryptedPreferences::EncryptedEnvelope(
-        content.to_vec(),
+    Ok(StoredEncryptedPreferences::LegacyPlaintext(
+        serde_json::from_value(value)?,
     ))
 }
 
@@ -2768,7 +3416,7 @@ fn decodePreferencesSyncedMutation(
     payload: &PreferencesSyncEntryPayload,
 ) -> Result<PreferencesSyncedMutation, PreferencesDataStoreError> {
     if !payload.jsonPath.is_empty() {
-        if payload.value.is_some() {
+        if !payload.value.is_null() {
             return Err(PreferencesDataStoreError::Message(
                 "structured preference operation must not include an entry value".to_string(),
             ));
@@ -2803,16 +3451,51 @@ fn decodePreferencesSyncedMutation(
         ));
     }
     match operation {
+        "alias" if payload.formatVersion == 2 && payload.schemaVersion.is_none() => {
+            let target = payload
+                .value
+                .as_str()
+                .filter(|target| !target.is_empty() && *target != payload.key)
+                .ok_or_else(|| {
+                    PreferencesDataStoreError::Message("Invalid preference identity alias".into())
+                })?;
+            Ok(PreferencesSyncedMutation::AliasEntry {
+                key: payload.key.clone(),
+                target: target.into(),
+            })
+        }
+        "increment" if payload.formatVersion == 2 => {
+            let delta = payload.value.as_i64().ok_or_else(|| {
+                PreferencesDataStoreError::Message("Invalid integer increment".into())
+            })?;
+            Ok(PreferencesSyncedMutation::IncrementEntry {
+                key: payload.key.clone(),
+                delta,
+            })
+        }
+        "patch_object" if payload.formatVersion == 2 => {
+            let patch: PreferencesObjectPatch = serde_json::from_value(payload.value.clone())?;
+            let mut keys = BTreeSet::new();
+            if patch
+                .delete
+                .iter()
+                .any(|key| patch.set.contains_key(key) || !keys.insert(key))
+            {
+                return Err(PreferencesDataStoreError::Message(
+                    "Conflicting object patch fields".into(),
+                ));
+            }
+            Ok(PreferencesSyncedMutation::PatchObject {
+                key: payload.key.clone(),
+                patch,
+            })
+        }
         "set" => Ok(PreferencesSyncedMutation::SetEntry {
             key: payload.key.clone(),
-            value: payload.value.clone().ok_or_else(|| {
-                PreferencesDataStoreError::Message(
-                    "preference set operation is missing its value".to_string(),
-                )
-            })?,
+            value: payload.value.clone(),
         }),
         "delete" => {
-            if payload.value.is_some() {
+            if !payload.value.is_null() {
                 return Err(PreferencesDataStoreError::Message(
                     "preference delete operation must not include a value".to_string(),
                 ));
@@ -2825,6 +3508,23 @@ fn decodePreferencesSyncedMutation(
             "unsupported preference sync operation: {other}"
         ))),
     }
+}
+
+/// Enforces plugin data ownership without changing the separate native preference namespace contract.
+fn validatePluginPreferenceSyncPath(path: &str) -> Result<(), PreferencesDataStoreError> {
+    use operit_util::RuntimeStorageLayout::{runtimeStorageOwnership, RuntimeStorageOwnership};
+    if path.starts_with("runtime/plugin_data/") {
+        let canonical = operit_util::PluginStoragePaths::resolveStoragePath(path)
+            .map_err(PreferencesDataStoreError::Message)?;
+        if canonical != path || !path.ends_with(".preferences.json") {
+            return Err(PreferencesDataStoreError::Message("Invalid synchronized plugin preference path".into()));
+        }
+        match runtimeStorageOwnership(path).map_err(PreferencesDataStoreError::Message)? {
+            RuntimeStorageOwnership::Space => {},
+            RuntimeStorageOwnership::CoreNode | RuntimeStorageOwnership::Ephemeral => return Err(PreferencesDataStoreError::Message("Synchronized preferences require Space-owned storage".into())),
+        }
+    }
+    Ok(())
 }
 
 /// Encodes a preference entry identity without delimiter or path parsing.
@@ -2871,135 +3571,6 @@ fn preferencesSyncBatchesByPath(
     Ok(batchesByPath)
 }
 
-/// Returns the whole-entry and JSON-parent identities that replace this location.
-/// Reading the canonical entity id also works before encrypted payload decoding.
-#[allow(non_snake_case)]
-pub(crate) fn preferenceMutationAncestorEntityIds(
-    operation: &SyncOperation,
-) -> Option<Vec<String>> {
-    if operation.domain != "preferences" {
-        return None;
-    }
-    let (storagePath, key, path): (String, String, Vec<PreferencesSyncJsonPathSegment>) =
-        serde_json::from_str(&operation.entityId).ok()?;
-    (0..path.len())
-        .map(|length| preferenceMutationEntityId(&storagePath, &key, &path[..length]).ok())
-        .collect()
-}
-
-/// Produces independently mergeable mutations for every changed JSON location.
-#[allow(non_snake_case)]
-fn structuredJsonMutations(
-    previous: &Value,
-    next: &Value,
-) -> Vec<PreferencesStructuredJsonMutation> {
-    let mut mutations = Vec::new();
-    collectStructuredJsonMutations(previous, next, &mut Vec::new(), &mut mutations);
-    mutations
-}
-
-/// Recursively compares JSON objects and stable-id arrays without relying on field-name patterns.
-#[allow(non_snake_case)]
-fn collectStructuredJsonMutations(
-    previous: &Value,
-    next: &Value,
-    path: &mut Vec<PreferencesSyncJsonPathSegment>,
-    mutations: &mut Vec<PreferencesStructuredJsonMutation>,
-) {
-    if previous == next {
-        return;
-    }
-    match (previous, next) {
-        (Value::Object(previousObject), Value::Object(nextObject)) => {
-            let fields = previousObject
-                .keys()
-                .chain(nextObject.keys())
-                .cloned()
-                .collect::<BTreeSet<_>>();
-            for field in fields {
-                path.push(PreferencesSyncJsonPathSegment::Field(field.clone()));
-                match (previousObject.get(&field), nextObject.get(&field)) {
-                    (Some(previousValue), Some(nextValue)) => {
-                        collectStructuredJsonMutations(previousValue, nextValue, path, mutations)
-                    }
-                    (None, Some(nextValue)) => mutations.push(PreferencesStructuredJsonMutation {
-                        path: path.clone(),
-                        value: Some(nextValue.clone()),
-                    }),
-                    (Some(_), None) => mutations.push(PreferencesStructuredJsonMutation {
-                        path: path.clone(),
-                        value: None,
-                    }),
-                    (None, None) => unreachable!("JSON field union must contain each field"),
-                }
-                path.pop();
-            }
-        }
-        (Value::Array(previousArray), Value::Array(nextArray)) => {
-            match (
-                stableJsonItemsById(previousArray),
-                stableJsonItemsById(nextArray),
-            ) {
-                (Some(previousItems), Some(nextItems)) => {
-                    let itemIds = previousItems
-                        .keys()
-                        .chain(nextItems.keys())
-                        .cloned()
-                        .collect::<BTreeSet<_>>();
-                    for itemId in itemIds {
-                        path.push(PreferencesSyncJsonPathSegment::Item(itemId.clone()));
-                        match (previousItems.get(&itemId), nextItems.get(&itemId)) {
-                            (Some(previousValue), Some(nextValue)) => {
-                                collectStructuredJsonMutations(
-                                    previousValue,
-                                    nextValue,
-                                    path,
-                                    mutations,
-                                )
-                            }
-                            (None, Some(nextValue)) => {
-                                mutations.push(PreferencesStructuredJsonMutation {
-                                    path: path.clone(),
-                                    value: Some((*nextValue).clone()),
-                                })
-                            }
-                            (Some(_), None) => mutations.push(PreferencesStructuredJsonMutation {
-                                path: path.clone(),
-                                value: None,
-                            }),
-                            (None, None) => {
-                                unreachable!("JSON item union must contain each item")
-                            }
-                        }
-                        path.pop();
-                    }
-                }
-                _ => mutations.push(PreferencesStructuredJsonMutation {
-                    path: path.clone(),
-                    value: Some(next.clone()),
-                }),
-            }
-        }
-        _ => mutations.push(PreferencesStructuredJsonMutation {
-            path: path.clone(),
-            value: Some(next.clone()),
-        }),
-    }
-}
-
-/// Indexes a JSON array whose elements all expose distinct non-empty string ids.
-#[allow(non_snake_case)]
-fn stableJsonItemsById(values: &[Value]) -> Option<BTreeMap<String, &Value>> {
-    let mut items = BTreeMap::new();
-    for value in values {
-        let id = value.as_object()?.get("id")?.as_str()?;
-        if id.is_empty() || items.insert(id.to_string(), value).is_some() {
-            return None;
-        }
-    }
-    Some(items)
-}
-
 /// Applies one structured JSON mutation to an existing preference entry.
 #[allow(non_snake_case)]
 fn applyStructuredJsonPreferenceMutation(
@@ -3019,9 +3590,9 @@ fn applyStructuredJsonPreferenceMutation(
             key.name
         ))
     })?;
-    let mut root: Value = serde_json::from_str(encoded)?;
+    let mut root = encoded.clone();
     applyStructuredJsonMutation(&mut root, path, value)?;
-    preferences.set(key, serde_json::to_string(&root)?);
+    preferences.set(key, root);
     Ok(())
 }
 
@@ -3234,6 +3805,14 @@ fn notifyPreferencesDataStoreSubscribers(signal: &PreferencesDataStoreChangeSign
             }),
         )
         .expect("preferences observer task must be scheduled");
+}
+
+/// Installs the synchronous observation host used by repository preference tests.
+#[cfg(test)]
+pub(crate) fn installPreferenceObserverTestHost() {
+    operit_host_api::HostManager::setDefaultHostRuntimeTaskSchedulerHost(Arc::new(
+        PreferencesDataStoreTests::ImmediatePreferenceObserverScheduler,
+    ));
 }
 
 #[cfg(test)]

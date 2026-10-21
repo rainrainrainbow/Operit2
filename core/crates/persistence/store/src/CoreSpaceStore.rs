@@ -38,6 +38,13 @@ pub struct CoreSpaceDeviceProfile {
     pub model: String,
     #[serde(default)]
     pub coreVersion: Option<String>,
+    /// The pairing generation this device announced while admitted. A removal
+    /// revokes exactly this generation: only pairings stamped with it are
+    /// forgotten, while a pairing the device made after leaving and resetting
+    /// (its next generation) survives. Absent on profiles from older cores,
+    /// whose removal semantics stay unchanged.
+    #[serde(default)]
+    pub pairingIncarnation: Option<String>,
     pub updatedAt: i64,
 }
 
@@ -67,7 +74,6 @@ pub struct CoreSpaceDevicePresence {
     pub nodeId: String,
     pub active: bool,
     pub baseUrl: String,
-    pub tokenHash: String,
     pub version: String,
     pub updatedAt: i64,
 }
@@ -494,6 +500,7 @@ impl CoreSpaceStore {
             platform,
             model,
             coreVersion: Some(coreVersion),
+            pairingIncarnation: None,
             updatedAt: currentTimeMillis(),
         };
         self.writeDeviceProfile(&profile)?;
@@ -524,6 +531,7 @@ impl CoreSpaceStore {
         platform: String,
         model: String,
         coreVersion: String,
+        pairingIncarnation: Option<String>,
     ) -> Result<CoreSpaceDeviceProfile, String> {
         validateDeviceProfileField("display name", &displayName)?;
         validateDeviceProfileField("platform", &platform)?;
@@ -544,7 +552,8 @@ impl CoreSpaceStore {
                 if profile.displayName == displayName
                     && profile.platform == platform
                     && profile.model == model
-                    && profile.coreVersion.as_deref() == Some(coreVersion.as_str()) =>
+                    && profile.coreVersion.as_deref() == Some(coreVersion.as_str())
+                    && profile.pairingIncarnation == pairingIncarnation =>
             {
                 return Ok(profile.clone());
             }
@@ -555,6 +564,7 @@ impl CoreSpaceStore {
                 platform,
                 model,
                 coreVersion: Some(coreVersion),
+                pairingIncarnation,
                 updatedAt: currentTimeMillis(),
             },
             None => CoreSpaceDeviceProfile {
@@ -564,6 +574,7 @@ impl CoreSpaceStore {
                 platform,
                 model,
                 coreVersion: Some(coreVersion),
+                pairingIncarnation,
                 updatedAt: currentTimeMillis(),
             },
         };
@@ -605,14 +616,14 @@ impl CoreSpaceStore {
                 continue;
             }
             let preferences =
-                PreferencesDataStore::newWithStorage(self.storage.clone(), entry.path.clone())
+                self.recordStore(entry.path.clone())
                     .data()
                     .map_err(|error| error.to_string())?;
             let encoded = preferences
                 .get(&stringPreferencesKey(CORE_SPACE_RECORD_KEY))
                 .ok_or_else(|| format!("Device space profile record is empty: {}", entry.path))?;
             let profile: CoreSpaceDeviceProfile =
-                serde_json::from_str(encoded).map_err(|error| error.to_string())?;
+                serde_json::from_value(encoded.clone()).map_err(|error| error.to_string())?;
             validateDeviceProfile(&profile)?;
             profiles.insert(profile.nodeId.clone(), profile);
         }
@@ -675,7 +686,6 @@ impl CoreSpaceStore {
         &self,
         active: bool,
         baseUrl: String,
-        tokenHash: String,
         version: String,
     ) -> Result<CoreSpaceDevicePresence, String> {
         let identity = CoreNodeIdentityStore::new(self.storage.clone()).initialize()?;
@@ -683,7 +693,6 @@ impl CoreSpaceStore {
             nodeId: identity.nodeId,
             active,
             baseUrl,
-            tokenHash,
             version,
             updatedAt: currentTimeMillis(),
         };
@@ -713,14 +722,14 @@ impl CoreSpaceStore {
                 continue;
             }
             let preferences =
-                PreferencesDataStore::newWithStorage(self.storage.clone(), entry.path.clone())
+                self.recordStore(entry.path.clone())
                     .data()
                     .map_err(|error| error.to_string())?;
             let encoded = preferences
                 .get(&stringPreferencesKey(CORE_SPACE_RECORD_KEY))
                 .ok_or_else(|| format!("Device space presence record is empty: {}", entry.path))?;
             let presence: CoreSpaceDevicePresence =
-                serde_json::from_str(encoded).map_err(|error| error.to_string())?;
+                serde_json::from_value(encoded.clone()).map_err(|error| error.to_string())?;
             validateDevicePresence(&presence)?;
             presences.insert(presence.nodeId.clone(), presence);
         }
@@ -1088,15 +1097,20 @@ impl CoreSpaceStore {
             if entry.isDirectory {
                 continue;
             }
+            // The atomic writer stages private dot-prefixed siblings; a killed
+            // process leaves them behind and they are never member records.
+            if entry.path.rsplit('/').next().is_some_and(|name| name.starts_with('.')) {
+                continue;
+            }
             let preferences =
-                PreferencesDataStore::newWithStorage(self.storage.clone(), entry.path.clone())
+                self.recordStore(entry.path.clone())
                     .data()
                     .map_err(|error| error.to_string())?;
             let encoded = preferences
                 .get(&stringPreferencesKey(CORE_SPACE_RECORD_KEY))
                 .ok_or_else(|| format!("Device space member record is empty: {}", entry.path))?;
             let record: CoreSpaceMemberRecord =
-                serde_json::from_str(encoded).map_err(|error| error.to_string())?;
+                serde_json::from_value(encoded.clone()).map_err(|error| error.to_string())?;
             validateMemberRecord(&record)?;
             records.insert(record.nodeId.clone(), record);
         }
@@ -1109,7 +1123,7 @@ impl CoreSpaceStore {
         let mut preferences = emptyPreferences();
         preferences.set(
             &stringPreferencesKey(CORE_SPACE_RECORD_KEY),
-            serde_json::to_string(record).map_err(|error| error.to_string())?,
+            serde_json::to_value(record).map_err(|error| error.to_string())?,
         );
         self.syncedMemberStore(&record.nodeId)
             .replaceRecoverably(preferences)
@@ -1187,7 +1201,7 @@ impl CoreSpaceStore {
                 continue;
             }
             let preferences =
-                PreferencesDataStore::newWithStorage(self.storage.clone(), entry.path.clone())
+                self.recordStore(entry.path.clone())
                     .data()
                     .map_err(|error| error.to_string())?;
             let encoded = preferences
@@ -1196,7 +1210,7 @@ impl CoreSpaceStore {
                     format!("Device space connection record is empty: {}", entry.path)
                 })?;
             let record: CoreSpaceTopologyRecord =
-                serde_json::from_str(encoded).map_err(|error| error.to_string())?;
+                serde_json::from_value(encoded.clone()).map_err(|error| error.to_string())?;
             validateTopologyRecord(&record)?;
             records.insert(record.nodeId.clone(), record);
         }
@@ -1209,7 +1223,7 @@ impl CoreSpaceStore {
         let mut preferences = emptyPreferences();
         preferences.set(
             &stringPreferencesKey(CORE_SPACE_RECORD_KEY),
-            serde_json::to_string(record).map_err(|error| error.to_string())?,
+            serde_json::to_value(record).map_err(|error| error.to_string())?,
         );
         self.recordStore(
             format!(
@@ -1228,7 +1242,7 @@ impl CoreSpaceStore {
         let mut preferences = emptyPreferences();
         preferences.set(
             &stringPreferencesKey(CORE_SPACE_RECORD_KEY),
-            serde_json::to_string(presence).map_err(|error| error.to_string())?,
+            serde_json::to_value(presence).map_err(|error| error.to_string())?,
         );
         self.recordStore(
             format!(
@@ -1247,7 +1261,7 @@ impl CoreSpaceStore {
         let mut preferences = emptyPreferences();
         preferences.set(
             &stringPreferencesKey(CORE_SPACE_RECORD_KEY),
-            serde_json::to_string(profile).map_err(|error| error.to_string())?,
+            serde_json::to_value(profile).map_err(|error| error.to_string())?,
         );
         self.recordStore(
             format!(
@@ -1266,12 +1280,25 @@ impl CoreSpaceStore {
         )
     }
 
+    /// Opens versioned complete Space records using the declared storage scope.
     fn recordStore(&self, path: impl Into<String>) -> PreferencesDataStore {
-        if self.recordSyncOperations {
+        let store = if self.recordSyncOperations {
             PreferencesDataStore::newWithStorage(self.storage.clone(), path)
         } else {
             (*CoreNodeStateStore::newWithStorage(self.storage.clone(), path)).clone()
-        }
+        };
+        store.withSchema(2, |version, preferences| match version {
+            0 => Ok(()),
+            1 => {
+                let key = stringPreferencesKey(CORE_SPACE_RECORD_KEY);
+                if let Some(encoded) = preferences.getTyped::<String>(&key)? {
+                    let record: serde_json::Map<String, serde_json::Value> = serde_json::from_str(&encoded)?;
+                    preferences.set(&key, serde_json::Value::Object(record));
+                }
+                Ok(())
+            }
+            from => Err(crate::PreferencesDataStore::PreferencesDataStoreError::MissingMigration { from, to: from + 1 }),
+        })
     }
 
 }
@@ -1365,7 +1392,6 @@ fn validateDevicePresence(presence: &CoreSpaceDevicePresence) -> Result<(), Stri
     validateNodeId(&presence.nodeId)?;
     if presence.active {
         validateDevicePresenceField("base URL", &presence.baseUrl)?;
-        validateDevicePresenceField("token hash", &presence.tokenHash)?;
         validateDevicePresenceField("version", &presence.version)?;
     }
     if presence.updatedAt <= 0 {
@@ -1757,6 +1783,7 @@ mod tests {
                 platform: "test".to_string(),
                 model: "test".to_string(),
                 coreVersion: Some("test".to_string()),
+                pairingIncarnation: None,
                 updatedAt: currentTimeMillis(),
             })
             .expect("test member device profile must write");
@@ -1770,8 +1797,39 @@ mod tests {
                 "test".to_string(),
                 "test".to_string(),
                 "test".to_string(),
+                None,
             )
             .expect("test device profile must initialize");
+    }
+
+    /// A killed process leaves an atomic-write staging sibling in the members
+    /// directory; Space initialization must skip it instead of panicking.
+    #[test]
+    fn initialize_ignores_leftover_partial_staging_files_in_members_directory() {
+        let host = Arc::new(MemoryStorageHost::default());
+        let store = CoreSpaceStore::new(host.clone());
+        initializeTestDeviceProfile(&store);
+        store
+            .initializeNamed("local-space".to_string())
+            .expect("test space must initialize");
+        host.writeBytes(
+            &format!(
+                "{RUNTIME_SPACE_MEMBERS_DIR_PATH}/.core-staging.preferences.json.3d75c4a5-2e81-4d0a-8f85-11ee23df1e79.partial"
+            ),
+            b"uncommitted",
+        )
+        .expect("test staging file must write");
+
+        let space = store
+            .initialize()
+            .expect("leftover staging files must not break Space initialization");
+        assert!(
+            space
+                .members
+                .iter()
+                .all(|member| !member.contains("staging")),
+            "the staging sibling must not surface as a member"
+        );
     }
 
     /// Verifies remote member ejection rewrites the member as a standalone
@@ -2286,6 +2344,7 @@ mod tests {
         assert_eq!(*host.files.lock().unwrap(), before);
     }
 
+    /// Keeps business clocks separate from authority projection and checks explicit storage revocation.
     #[test]
     fn authority_projection_does_not_skip_older_business_operations_after_storage_grant() {
         let source = Arc::new(MemoryStorageHost::default());
@@ -2295,13 +2354,15 @@ mod tests {
         sourcePolicy.initializeCurrentSpace().unwrap();
         addTestSpaceMember(&sourceSpace, "projection-member");
         sourcePolicy.admitMember("projection-member".into()).unwrap();
-        sourcePolicy.setIdentity(NetworkControlIdentityAssignment { nodeId: "projection-member".into(), roleId: "runner".into() }).unwrap();
+        sourcePolicy.setIdentity(NetworkControlIdentityAssignment { nodeId: "projection-member".into(), roleId: "edge".into() }).unwrap();
         let sourceLog = SyncOperationStore::new(source.clone(), RUNTIME_SYNC_DIR_PATH);
         let business = sourceLog.appendLocalOperation(&CoreNodeIdentityStore::new(source.clone()).initialize().unwrap().nodeId, NewSyncOperation {
             domain: "chat".into(), entityType: "test".into(), entityId: "older-message".into(),
             operation: "write".into(), semantics: SyncOperationSemantics::Transaction, payload: serde_json::json!({}),
         }).unwrap();
-        sourcePolicy.setIdentity(NetworkControlIdentityAssignment { nodeId: "projection-member".into(), roleId: "storage".into() }).unwrap();
+        sourcePolicy.defineRole(NetworkControlRole { roleId: "replica".into(), displayName: "Test replica".into(),
+            capabilities: BTreeSet::from(["storage.provide".into()]) }).unwrap();
+        sourcePolicy.setIdentity(NetworkControlIdentityAssignment { nodeId: "projection-member".into(), roleId: "replica".into() }).unwrap();
         let receiver = Arc::new(MemoryStorageHost::default());
         CoreNodeIdentityStore::new(receiver.clone()).writeNodeId("projection-member".into()).unwrap();
         let receiverSpace = CoreSpaceStore::newNodeLocal(receiver.clone());
@@ -2334,7 +2395,12 @@ mod tests {
             "a storage member cannot forge an unknown command attributed to the administrator");
         assert_eq!(receiver.readBytes("runtime/link_access/space_policy.preferences.json").unwrap(), before);
         receiverPolicy.projectPeerControlOperations(&admin, std::slice::from_ref(&next)).unwrap();
-        let revoke = sourcePolicy.clearIdentity("projection-member".into()).unwrap();
+        let reset = sourcePolicy.clearIdentity("projection-member".into()).unwrap();
+        receiverPolicy.projectPeerControlOperations(&admin, std::slice::from_ref(&reset)).unwrap();
+        assert!(receiverPolicy.nodeHasCapability("projection-member", "storage.provide", None).unwrap());
+        let revoke = sourcePolicy.setIdentity(NetworkControlIdentityAssignment {
+            nodeId: "projection-member".into(), roleId: "edge".into(),
+        }).unwrap();
         receiverPolicy.projectPeerControlOperations(&admin, std::slice::from_ref(&revoke)).unwrap();
         assert!(!receiverPolicy.nodeHasCapability("projection-member", "storage.provide", None).unwrap());
         sourcePolicy.defineRole(NetworkControlRole { roleId: "limited-manager".into(), displayName: "Limited manager".into(),
@@ -2349,8 +2415,9 @@ mod tests {
         assert_eq!(SyncOperationStore::new(receiver, RUNTIME_SYNC_DIR_PATH).localClock().unwrap().sequenceFor(&admin), 0);
     }
 
+    /// Gives ordinary admitted members the declared shared storage capability.
     #[test]
-    fn network_control_admission_assigns_the_default_user_capabilities_without_storage() {
+    fn network_control_admission_assigns_the_default_user_capabilities_with_storage() {
         let host = Arc::new(MemoryStorageHost::default());
         let spaceStore = CoreSpaceStore::new(host.clone());
         initializeTestDeviceProfile(&spaceStore);
@@ -2365,15 +2432,12 @@ mod tests {
             .expect("administrator must admit a member");
 
         assert!(control
-            .nodeHasCapability("peer-member", "network.user", None)
-            .expect("default user capability must materialize"));
+            .nodeHasCapability("peer-member", "network.devices.view", None)
+            .expect("default user device view capability must materialize"));
         assert!(control
-            .nodeHasCapability("peer-member", "chat.read", None)
-            .expect("default user chat read capability must materialize"));
-        assert!(!control
             .nodeHasCapability("peer-member", "storage.provide", None)
             .expect("default user storage capability must be evaluated"),
-            "ordinary membership must not grant Space storage by default");
+            "ordinary membership must grant its declared Space storage capability");
         assert!(control
             .nodeHasCapability("peer-member", "network.relay", None)
             .expect("default user relay capability must materialize"));
@@ -2397,15 +2461,19 @@ mod tests {
         control
             .admitMember("peer-runner".to_string())
             .expect("administrator must admit a member");
+        control.defineRole(NetworkControlRole {
+            roleId: "history-reader".into(), displayName: "History reader".into(),
+            capabilities: BTreeSet::from(["network.audit.read".into()]),
+        }).unwrap();
         control
             .setIdentity(NetworkControlIdentityAssignment {
                 nodeId: "peer-runner".to_string(),
-                roleId: "auditor".to_string(),
+                roleId: "history-reader".to_string(),
             })
-            .expect("administrator must grant auditor role");
+            .expect("administrator must grant custom history reader role");
         assert!(control
             .nodeHasCapability("peer-runner", "network.audit.read", None)
-            .expect("auditor capability must materialize"));
+            .expect("audit capability must materialize"));
 
         control
             .removeMember("peer-runner".to_string())
@@ -2416,10 +2484,10 @@ mod tests {
 
         assert!(!control
             .nodeHasCapability("peer-runner", "network.audit.read", None)
-            .expect("readmitted member must not regain auditor capability"));
+            .expect("readmitted member must not regain audit capability"));
         assert!(control
-            .nodeHasCapability("peer-runner", "network.user", None)
-            .expect("readmitted member must receive ordinary capability"));
+            .nodeHasCapability("peer-runner", "network.devices.view", None)
+            .expect("readmitted member must receive device view capability"));
         assert!(control
             .nodeHasCapability("peer-runner", "runtime.execute", None)
             .expect("readmitted member must receive default execution capability"));

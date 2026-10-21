@@ -1,3 +1,5 @@
+#[path = "MergeRules.rs"]
+mod MergeRules;
 #[path = "SyncAppliedChanges.rs"]
 pub mod SyncAppliedChanges;
 #[cfg(feature = "full")]
@@ -13,10 +15,14 @@ pub mod CoreSpaceStore;
 #[path = "NetworkControlStore.rs"]
 pub mod NetworkControlStore;
 #[cfg(feature = "full")]
-#[path = "ObjectBoxStore.rs"]
-pub mod ObjectBoxStore;
+#[path = "PluginStorage.rs"]
+pub mod PluginStorage;
+#[path = "PreferenceMerge.rs"]
+pub mod PreferenceMerge;
 #[path = "PreferencesDataStore.rs"]
 pub mod PreferencesDataStore;
+#[path = "PreferencesExport.rs"]
+pub mod PreferencesExport;
 #[path = "PreferencesEncryption.rs"]
 pub mod PreferencesEncryption;
 #[cfg(feature = "full")]
@@ -35,8 +41,6 @@ pub mod SqliteStore;
 #[path = "SyncOperationStore.rs"]
 pub mod SyncOperationStore;
 
-#[cfg(feature = "full")]
-pub use ObjectBoxStore::*;
 pub use PreferencesDataStore::*;
 #[cfg(feature = "full")]
 pub use RuntimeFileSyncStore::*;
@@ -53,3 +57,13 @@ pub mod db;
 pub mod repository;
 #[cfg(feature = "full")]
 pub mod sync;
+
+#[cfg(feature = "full")]
+#[path = "PluginExtensions.rs"]
+pub(crate) mod PluginExtensions;
+
+#[cfg(feature = "full")]
+#[path = "ChatExecutionLease.rs"]
+pub mod ChatExecutionLease;
+
+pub mod DevicePreferencesStore;

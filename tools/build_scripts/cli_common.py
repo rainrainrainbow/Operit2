@@ -8,16 +8,21 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
+from cli_macos_signing import sign_cli_macos
+
 from common import (
     DIST_DIR,
+    release_asset_name,
     REPO_ROOT,
     copy_required_file,
     compress_tar_gz,
     compress_zip,
     host_platform,
+    prepare_plugin_assets,
     require_command,
     reset_dir,
     run,
+    verify_cli_plugin_assets,
 )
 
 
@@ -77,8 +82,8 @@ def cli_package_dir(target: CliBuildTarget) -> Path:
 
 # Returns the release archive path for one packaged CLI target.
 def cli_package_path(target: CliBuildTarget) -> Path:
-    return DIST_DIR / (
-        f"operit2-cli-{target.platform}-{target.arch}.{cli_archive_extension(target.platform)}"
+    return DIST_DIR / release_asset_name(
+        "cli", target.platform, target.arch, cli_archive_extension(target.platform)
     )
 
 
@@ -295,6 +300,7 @@ def build_cli_target(
     use_default_target: bool = False,
 ) -> Path:
     require_command("cargo")
+    prepare_plugin_assets()
     binary_name = cli_binary_name(target.platform)
     package_dir = cli_package_dir(target)
     package_path = cli_package_path(target)
@@ -322,9 +328,12 @@ def build_cli_target(
         )
         binary_source = cli_target_binary_path(target)
 
+    verify_cli_plugin_assets(binary_source)
     reset_dir(package_dir)
     copy_required_file(binary_source, package_dir / binary_name)
     write_cli_installer_files(package_dir, target.platform)
+    if target.platform == "macos":
+        sign_cli_macos(package_dir / binary_name)
 
     if target.platform == "windows":
         compress_zip(package_dir, package_path)

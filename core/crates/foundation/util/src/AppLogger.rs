@@ -1,5 +1,6 @@
 #[cfg(not(target_os = "espidf"))]
 use std::backtrace::Backtrace;
+use std::cell::RefCell;
 use std::fmt::Write as _;
 use std::sync::{Arc, Mutex, Once, OnceLock};
 
@@ -20,20 +21,29 @@ pub const ERROR: i32 = 6;
 /// Android-compatible assert log priority.
 pub const ASSERT: i32 = 7;
 
-/// First Verbose detail level.
+/// Process and configuration lifecycle diagnostics (V1).
 pub const VERBOSE_LEVEL_1: i32 = 1;
-/// Second Verbose detail level.
+/// User-operation stages and aggregate timings (V2).
 pub const VERBOSE_LEVEL_2: i32 = 2;
-/// Third Verbose detail level.
+/// Service, provider, plugin, and tool invocation boundaries (V3).
 pub const VERBOSE_LEVEL_3: i32 = 3;
-/// Fourth Verbose detail level.
+/// Component, session, and resource lifecycle diagnostics (V4).
 pub const VERBOSE_LEVEL_4: i32 = 4;
-/// Fifth Verbose detail level.
+/// Routing, scheduling, persistence, and state propagation internals (V5).
 pub const VERBOSE_LEVEL_5: i32 = 5;
-/// Sixth Verbose detail level.
+/// Per-item, per-chunk, repeated-loop, and payload diagnostics (V6).
 pub const VERBOSE_LEVEL_6: i32 = 6;
 
 const TOOLPKG_LOG_TAG: &str = "ToolPkg";
+
+/// Size cap for one log file; crossing it evicts the oldest records.
+const LOG_FILE_MAX_BYTES: i64 = 4 * 1024 * 1024;
+/// Newest bytes kept after one log file eviction pass.
+const LOG_FILE_KEEP_BYTES: i64 = 2 * 1024 * 1024;
+/// Cap for the in-memory entry history.
+const MAX_MEMORY_ENTRIES: usize = 4096;
+/// Entries kept after one in-memory eviction pass.
+const KEEP_MEMORY_ENTRIES: usize = 2048;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 /// One in-memory and file-backed application log entry.
@@ -56,6 +66,43 @@ struct LoggerState {
     package_log_file: Option<String>,
     entries: Vec<LogEntry>,
     retain_entries: bool,
+}
+
+/// Retains formatted file records only for the current synchronous execution step.
+struct BatchedLogFileWrite {
+    host: Arc<dyn FileSystemHost>,
+    path: String,
+    content: String,
+}
+
+#[derive(Default)]
+struct LogFileWriteBatchState {
+    depth: usize,
+    writes: Vec<BatchedLogFileWrite>,
+}
+
+thread_local! {
+    static FILE_WRITE_BATCH: RefCell<LogFileWriteBatchState> = RefCell::new(LogFileWriteBatchState::default());
+}
+
+/// Flushes each file once when the owning thread leaves its outermost synchronous batch.
+pub struct LogFileWriteBatch {
+    owner_thread: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+impl Drop for LogFileWriteBatch {
+    /// Flushes after releasing the thread-local borrow, including during error unwinding.
+    fn drop(&mut self) {
+        let writes = FILE_WRITE_BATCH.with(|batch| {
+            let mut batch = batch.borrow_mut();
+            batch.depth -= 1;
+            if batch.depth == 0 { std::mem::take(&mut batch.writes) } else { Vec::new() }
+        });
+        for write in writes {
+            let _ = write.host.writeFile(&write.path, &write.content, true);
+            evict_log_file_oldest(&write.host, &write.path);
+        }
+    }
 }
 
 static STATE: OnceLock<Mutex<LoggerState>> = OnceLock::new();
@@ -90,6 +137,21 @@ fn install_host_log_sink_once() {
 pub struct AppLogger;
 
 impl AppLogger {
+    /// Coalesces file writes for a synchronous scope while preserving individual records and timestamps.
+    pub fn batch_file_writes() -> LogFileWriteBatch {
+        FILE_WRITE_BATCH.with(|batch| batch.borrow_mut().depth += 1);
+        LogFileWriteBatch { owner_thread: std::marker::PhantomData }
+    }
+
+    /// Batches only each synchronous poll and flushes before a future yields or changes threads.
+    pub async fn batch_future_file_writes<F: std::future::Future>(future: F) -> F::Output {
+        let mut future = std::pin::pin!(future);
+        std::future::poll_fn(|context| {
+            let _batch = Self::batch_file_writes();
+            future.as_mut().poll(context)
+        }).await
+    }
+
     /// Controls in-memory history independently of console/file sinks.
     /// Constrained apps may disable retention without changing other hosts.
     pub fn set_retain_entries(enabled: bool) {
@@ -264,24 +326,24 @@ impl AppLogger {
             .map_err(|error| error.message)
     }
 
-    /// Writes a verbose log message.
+    /// Writes process or configuration lifecycle diagnostics at Verbose level one.
     pub fn v(tag: &str, msg: &str) -> i32 {
         Self::v_with_level(tag, msg, VERBOSE_LEVEL_1)
     }
 
-    /// Writes a verbose log message with an explicit detail level.
+    /// Writes diagnostics at an explicit depth from lifecycle (V1) through per-item detail (V6).
     pub fn v_with_level(tag: &str, msg: &str, verbose_level: i32) -> i32 {
         assert!((VERBOSE_LEVEL_1..=VERBOSE_LEVEL_6).contains(&verbose_level));
         write_entry(VERBOSE, Some(verbose_level), tag, msg, None);
         0
     }
 
-    /// Writes a flow trace at Verbose detail level five.
+    /// Writes routing, scheduling, persistence, or state propagation diagnostics at V5.
     pub fn trace(tag: &str, msg: &str) -> i32 {
         Self::v_with_level(tag, msg, VERBOSE_LEVEL_5)
     }
 
-    /// Writes a high-frequency flow trace at Verbose detail level six.
+    /// Writes per-item, per-chunk, or repeated-loop diagnostics at V6.
     pub fn trace_detail(tag: &str, msg: &str) -> i32 {
         Self::v_with_level(tag, msg, VERBOSE_LEVEL_6)
     }
@@ -377,8 +439,10 @@ fn write_entry(
         log_file,
         package_log_file,
     ) = {
-        let mut guard = state().lock().expect("AppLogger mutex poisoned");
-        if guard.retain_entries { guard.entries.push(entry.clone()); }
+            let mut guard = state().lock().expect("AppLogger mutex poisoned");
+        if guard.retain_entries {
+            push_entry_capped(&mut guard.entries, entry.clone());
+        }
         (
             guard.enable_file_logging,
             guard.enable_console_logging,
@@ -400,9 +464,14 @@ fn write_entry(
         )
     {
         if !operit_host_api::tryLogHostConsole(priority, tag, &line) {
+            use std::io::Write as _;
             match priority {
-                ERROR | ASSERT => eprint!("{line}"),
-                _ => print!("{line}"),
+                ERROR | ASSERT => {
+                    let _ = std::io::stderr().write_all(line.as_bytes());
+                }
+                _ => {
+                    let _ = std::io::stdout().write_all(line.as_bytes());
+                }
             }
         }
     }
@@ -423,7 +492,69 @@ fn write_entry(
 
 /// Appends one formatted log line through the configured file-system host.
 fn append_line(file_system_host: &Arc<dyn FileSystemHost>, path: &str, line: &str) {
-    let _ = file_system_host.writeFile(path, line, true);
+    let batched = FILE_WRITE_BATCH.with(|batch| {
+        let mut batch = batch.borrow_mut();
+        if batch.depth == 0 { return false; }
+        match batch.writes.iter_mut().find(|write| write.path == path && Arc::ptr_eq(&write.host, file_system_host)) {
+            Some(write) => write.content.push_str(line),
+            None => batch.writes.push(BatchedLogFileWrite {
+                host: file_system_host.clone(), path: path.to_string(), content: line.to_string(),
+            }),
+        }
+        true
+    });
+    if !batched {
+        let _ = file_system_host.writeFile(path, line, true);
+        evict_log_file_oldest(file_system_host, path);
+    }
+}
+
+/// Appends one entry, evicting the oldest records once the history exceeds its cap.
+fn push_entry_capped(entries: &mut Vec<LogEntry>, entry: LogEntry) {
+    entries.push(entry);
+    let overflow = entries.len().saturating_sub(MAX_MEMORY_ENTRIES);
+    if overflow > 0 {
+        entries.drain(0..entries.len() - KEEP_MEMORY_ENTRIES);
+    }
+}
+
+/// Drops the oldest records of one log file once it exceeds the size cap.
+/// Best effort and silent: failures must never recurse back into logging.
+fn evict_log_file_oldest(file_system_host: &Arc<dyn FileSystemHost>, path: &str) {
+    let Ok(metadata) = file_system_host.fileExists(path) else {
+        return;
+    };
+    if !metadata.exists || metadata.isDirectory || metadata.size <= LOG_FILE_MAX_BYTES {
+        return;
+    }
+    let Ok(content) = file_system_host.readFile(path) else {
+        return;
+    };
+    let Some(kept) = newest_log_records(&content, LOG_FILE_KEEP_BYTES as usize) else {
+        return;
+    };
+    let mut trimmed = format!(
+        "{} I/AppLogger: log file exceeded the size limit; oldest records evicted\n",
+        format_timestamp_ms(operit_host_api::TimeUtils::currentTimeMillisU128())
+    );
+    trimmed.push_str(&kept);
+    let _ = file_system_host.writeFile(path, &trimmed, false);
+}
+
+/// Returns the newest records of one log text, keeping at most `keep_bytes`
+/// bytes and starting at a record boundary; `None` when nothing can be kept.
+fn newest_log_records(content: &str, keep_bytes: usize) -> Option<String> {
+    if content.len() <= keep_bytes {
+        return Some(content.to_string());
+    }
+    let mut cut = content.len() - keep_bytes;
+    while cut < content.len() && !content.is_char_boundary(cut) {
+        cut += 1;
+    }
+    match content[cut..].find('\n') {
+        Some(offset) => Some(content[cut + offset + 1..].to_string()),
+        None => None,
+    }
 }
 
 /// Creates an empty log file through the host when the path is absent.
@@ -448,6 +579,9 @@ fn ensure_log_file(file_system_host: &Arc<dyn FileSystemHost>, path: &str) -> Re
         file_system_host
             .writeFile(path, "", false)
             .map_err(|error| format!("Cannot create log file '{path}': {}", error.message))?;
+    } else if !metadata.isDirectory {
+        // Trims oversized logs left behind by previous runs at bind time.
+        evict_log_file_oldest(file_system_host, path);
     }
     Ok(())
 }

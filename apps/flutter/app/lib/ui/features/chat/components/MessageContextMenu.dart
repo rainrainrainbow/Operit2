@@ -170,13 +170,15 @@ class _MessageContextMenuState extends State<MessageContextMenu> {
     _longPressPointer = null;
   }
 
+  /// Positions the route menu in its owning Navigator overlay coordinates.
   Future<void> _showContextMenu() async {
     _cancelLongPress();
     final position = _menuPosition;
     if (position == null) {
       return;
     }
-    final overlay = Overlay.of(context).context.findRenderObject() as RenderBox;
+    final overlay =
+        Navigator.of(context).overlay!.context.findRenderObject()! as RenderBox;
     final localPosition = overlay.globalToLocal(position);
     final rect = RelativeRect.fromRect(
       localPosition & const Size(1, 1),
@@ -224,13 +226,6 @@ class _MessageContextMenuState extends State<MessageContextMenu> {
       ),
     ];
     if (message.sender == 'user') {
-      items.add(
-        _menuItem(
-          value: _MessageMenuAction.queueMemory,
-          icon: Icons.psychology_outlined,
-          label: '加入记忆队列',
-        ),
-      );
       items.addAll(<PopupMenuEntry<_MessageMenuSelection>>[
         _menuItem(
           value: _MessageMenuAction.editAndResend,
@@ -373,26 +368,6 @@ class _MessageContextMenuState extends State<MessageContextMenu> {
         );
         break;
       case _MessageMenuAction.editAndResend:
-        widget.onSelectMessageToEdit?.call(widget.message);
-        break;
-      case _MessageMenuAction.queueMemory:
-        try {
-          await widget.clients.chatRuntimeHolderMain
-              .enqueueSelectedMessagesForMemory(
-                chatId: widget.chatId,
-                messageTimestamps: [widget.message.timestamp],
-              );
-          if (mounted)
-            ScaffoldMessenger.of(
-              context,
-            ).showSnackBar(const SnackBar(content: Text('已加入所属记忆库队列')));
-        } catch (error) {
-          if (mounted)
-            ScaffoldMessenger.of(
-              context,
-            ).showSnackBar(SnackBar(content: Text('入队失败：$error')));
-        }
-        break;
       case _MessageMenuAction.modifyMemory:
         widget.onSelectMessageToEdit?.call(widget.message);
         break;
@@ -603,7 +578,7 @@ class _MessageContextMenuState extends State<MessageContextMenu> {
                 if (message.roleName.isNotEmpty)
                   Text(
                     l10n?.chatMessageRole(message.roleName) ??
-                        '角色: ${message.roleName}',
+                        '回复者: ${message.roleName}',
                   ),
                 if (message.modelName.isNotEmpty)
                   Text(
@@ -673,7 +648,6 @@ enum _MessageMenuAction {
   copy,
   editAndResend,
   modifyMemory,
-  queueMemory,
   rollback,
   regenerate,
   deleteVariant,
@@ -714,7 +688,6 @@ Map<String, Object?> _toolPkgJsonObject(Object? value, String fieldName) {
 
 String cleanMessageContent(String content) {
   return content
-      .replaceAll(ChatMarkupRegex.memoryTag, '')
       .replaceAll(ChatMarkupRegex.workspaceAttachmentTag, '')
       .replaceAll(ChatMarkupRegex.attachmentTag, '')
       .replaceAll(ChatMarkupRegex.attachmentSelfClosingTag, '')

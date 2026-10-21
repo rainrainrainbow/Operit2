@@ -1,9 +1,15 @@
+use super::ThemeConfigManager::{validateConfig, ThemeConfig, THEME_CONFIG_PREFIX};
+use super::ThemePreferenceSnapshot::{migrateLegacyThemePreferences, migrateLegacyThemeSnapshot};
+use operit_host_api::RuntimeStorageHost;
 use operit_store::PreferencesDataStore::{
-    stringPreferencesKey, Flow, PreferencesDataStore, PreferencesDataStoreError,
+    stringPreferencesKey, Flow, Preferences, PreferencesDataStore, PreferencesDataStoreError,
 };
 use operit_store::RuntimeStorageHost::defaultRuntimeStorageHost;
 use operit_util::LocaleUtils::LanguageCodes;
 use operit_util::OperitPaths;
+use serde_json::Value;
+use std::collections::BTreeSet;
+use std::sync::Arc;
 
 #[derive(Clone)]
 pub struct UserPreferencesManager {
@@ -21,21 +27,97 @@ impl UserPreferencesManager {
     /// Opens user preferences from the default runtime preference path.
     pub fn getInstance() -> Self {
         Self {
-            dataStore: PreferencesDataStore::newWithStorage(
-                defaultRuntimeStorageHost(),
-                OperitPaths::USER_PREFERENCES_PATH,
-            ),
+            dataStore: Self::store(defaultRuntimeStorageHost()),
+        }
+    }
+
+    /// Opens the single versioned owner of global user and appearance preferences.
+    pub(crate) fn store(storage: Arc<dyn RuntimeStorageHost>) -> PreferencesDataStore {
+        PreferencesDataStore::newWithStorage(storage, OperitPaths::USER_PREFERENCES_PATH)
+            .withSchema(4, Self::migratePreferences)
+    }
+
+    /// Applies each versioned migration owned by the user preferences file.
+    pub(crate) fn migratePreferences(
+        version: u32,
+        preferences: &mut Preferences,
+    ) -> Result<(), PreferencesDataStoreError> {
+        match version {
+            0 => Ok(()),
+            1 => {
+                for key in ["use_system_theme", "long_pasted_text_input_enabled"] {
+                    let key = stringPreferencesKey(key);
+                    if let Some(encoded) = preferences.getTyped::<String>(&key)? {
+                        preferences.set(&key, serde_json::from_str::<bool>(&encoded)?);
+                    }
+                }
+                let key = stringPreferencesKey("long_pasted_text_input_threshold");
+                if let Some(encoded) = preferences.getTyped::<String>(&key)? {
+                    preferences.set(&key, serde_json::from_str::<i32>(&encoded)?);
+                }
+                let key = stringPreferencesKey("theme_configs");
+                if let Some(encoded) = preferences.getTyped::<String>(&key)? {
+                    let configs: Vec<ThemeConfig> = serde_json::from_str(&encoded)?;
+                    preferences.set(&key, serde_json::to_value(configs)?);
+                }
+                let key = stringPreferencesKey("active_theme_config_id");
+                if let Some(encoded) = preferences.getTyped::<String>(&key)? {
+                    let selection: Option<String> = serde_json::from_str(&encoded)?;
+                    preferences.set(&key, serde_json::to_value(selection)?);
+                }
+                Ok(())
+            }
+            2 => {
+                let key = stringPreferencesKey("theme_configs");
+                if let Some(configs) = preferences.getTyped::<Vec<ThemeConfig>>(&key)? {
+                    let mut ids = BTreeSet::new();
+                    for mut config in configs {
+                        migrateLegacyThemeSnapshot(&mut config.snapshot)?;
+                        validateConfig(&config)?;
+                        if !ids.insert(config.id.clone()) {
+                            return Err(PreferencesDataStoreError::Message(
+                                "Duplicate theme configuration identifier during migration".into(),
+                            ));
+                        }
+                        let recordKey =
+                            stringPreferencesKey(&format!("{THEME_CONFIG_PREFIX}{}", config.id));
+                        if preferences.contains(&recordKey) {
+                            return Err(PreferencesDataStoreError::Message(
+                                "Theme migration destination already exists".into(),
+                            ));
+                        }
+                        preferences.set(&recordKey, serde_json::to_value(config)?);
+                    }
+                    preferences.remove(&key);
+                }
+                Ok(())
+            }
+            3 => {
+                migrateLegacyThemePreferences(preferences)?;
+                let records = preferences
+                    .iterEntries()
+                    .filter(|(key, _)| key.starts_with(THEME_CONFIG_PREFIX))
+                    .map(|(key, value)| (key.to_string(), value.clone()))
+                    .collect::<Vec<_>>();
+                for (key, value) in records {
+                    let mut config: ThemeConfig = serde_json::from_value(value)?;
+                    migrateLegacyThemeSnapshot(&mut config.snapshot)?;
+                    validateConfig(&config)?;
+                    preferences.set(&stringPreferencesKey(&key), serde_json::to_value(config)?);
+                }
+                Ok(())
+            }
+            from => Err(PreferencesDataStoreError::MissingMigration { from, to: from + 1 }),
         }
     }
 
     #[allow(non_snake_case)]
     /// Observes the selected application language code.
     pub fn appLanguage(&self) -> Flow<String> {
-        self.dataStore.dataFlow().map(|preferences| {
-            preferences
-                .get(&stringPreferencesKey("app_language"))
-                .cloned()
-                .unwrap_or_else(|| Self::DEFAULT_LANGUAGE.to_string())
+        self.dataStore.dataFlow().mapResult(|preferences| {
+            Ok(preferences
+                .getTyped::<String>(&stringPreferencesKey("app_language"))?
+                .unwrap_or_else(|| Self::DEFAULT_LANGUAGE.to_string()))
         })
     }
 

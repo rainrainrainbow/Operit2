@@ -3,11 +3,16 @@
 pub mod AtomicCounter;
 pub mod FileSystemResource;
 pub mod HostManager;
+pub mod PluginStorage;
 pub mod HttpServer;
 pub mod PluginSdkIpc;
 pub mod Tcp;
 pub mod TerminalWorkingDirectory;
 pub mod TimeUtils;
+pub mod JavaScriptBootstrap;
+pub mod JavaScriptCodeCache;
+pub use JavaScriptBootstrap::HostJavaScriptBootstrap;
+pub use JavaScriptCodeCache::HostJavaScriptCodeCache;
 pub use Tcp::{TcpConnection, TcpHost, TcpListener};
 pub mod SerialPort;
 pub use SerialPort::{SerialPortConnection, SerialPortHost};
@@ -192,6 +197,7 @@ impl HostEnvironmentDescriptor {
             environmentParameterDescriptionCn: String::new(),
             capabilities: vec![
                 "screen.capture".to_string(),
+                "ocr.recognition".to_string(),
                 "fs.read".to_string(),
                 "fs.write".to_string(),
                 "fs.search".to_string(),
@@ -220,6 +226,7 @@ impl HostEnvironmentDescriptor {
             ],
             structuredCapabilities: hostCapabilities(&[
                 "screen.capture",
+                "ocr.recognition",
                 "fs.read",
                 "fs.write",
                 "fs.search",
@@ -1247,12 +1254,56 @@ impl ComposeDslFilePickerRequest {
     }
 }
 
+/// A UTF-8 export saved to a destination selected by the host user.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ComposeDslFileSaveOptions {
+    pub suggestedName: String,
+    pub content: String,
+    pub mimeType: String,
+    pub extensions: Vec<String>,
+}
+
+/// A file-save request scoped to the originating Compose execution context.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ComposeDslFileSaveRequest {
+    pub routeInstanceId: String,
+    pub executionContextKey: String,
+    pub options: ComposeDslFileSaveOptions,
+}
+
+impl ComposeDslFileSaveRequest {
+    /// Validates the structured export without accepting a caller-supplied output path.
+    pub fn fromValue(payload: Value) -> HostResult<Self> {
+        let request: Self = serde_json::from_value(payload)
+            .map_err(|error| HostError::new(format!("Compose DSL file save request decode failed: {error}")))?;
+        if request.executionContextKey.trim().is_empty() {
+            return Err(HostError::new("Compose DSL file save executionContextKey is required"));
+        }
+        let name = &request.options.suggestedName;
+        if name.trim().is_empty() || name.chars().any(|value| matches!(value, '/' | '\\' | '\0')) {
+            return Err(HostError::new("Compose DSL file save requires a file name without a path"));
+        }
+        if request.options.mimeType.trim().is_empty() {
+            return Err(HostError::new("Compose DSL file save mimeType is required"));
+        }
+        if request.options.extensions.iter().any(|extension| extension.is_empty() || !extension.chars().all(|value| value.is_ascii_alphanumeric())) {
+            return Err(HostError::new("Compose DSL file save extensions must be nonempty alphanumeric tokens"));
+        }
+        Ok(request)
+    }
+}
+
 pub trait ComposeDslWebViewHost: Send + Sync {
     /// Executes one imperative WebView controller command for a Compose DSL screen.
     fn handleControllerCommand(&self, payload: &Value) -> HostResult<Value>;
 
     /// Opens one validated Compose DSL file picker through the platform owner.
     fn openFilePicker(&self, request: ComposeDslFilePickerRequest) -> HostResult<Value>;
+
+    /// Saves an export using a destination selected by the platform owner.
+    fn saveFile(&self, request: ComposeDslFileSaveRequest) -> HostResult<Value>;
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1880,6 +1931,8 @@ pub trait RuntimeSqliteTransaction {
     fn query(&mut self, sql: &str, params: Vec<SqliteValue>) -> HostResult<Vec<SqliteRow>>;
     fn lastInsertRowId(&self) -> HostResult<i64>;
     fn commit(self: Box<Self>) -> HostResult<()>;
+    /// Aborts this transaction explicitly and reports any rollback failure.
+    fn rollback(self: Box<Self>) -> HostResult<()>;
 }
 
 pub trait RuntimeSqliteHost: Send + Sync {
@@ -1956,6 +2009,17 @@ pub type HostJavaScriptInterruptHandler = Arc<dyn Fn() -> bool + Send + Sync + '
 
 /// Owns one concrete JavaScript runtime created by the active platform host.
 pub trait HostJavaScriptRuntime {
+    /// Executes shared trusted bootstrap bytecode in this runtime's independent global scope.
+    fn evaluateHostJavaScriptBootstrap(&mut self, source: &'static str) -> HostResult<()>;
+
+    /// Installs a Function-constructor equivalent with fixed parameter names.
+    /// Hosts may reuse compiled bytes; every invocation creates a function in this runtime only.
+    fn registerHostJavaScriptFunctionConstructor(
+        &mut self,
+        name: &str,
+        parameters: &[&str],
+    ) -> HostResult<()>;
+
     /// Evaluates one script without reading its return value.
     fn evaluateHostJavaScriptVoid(&mut self, scriptName: &str, script: &str) -> HostResult<()>;
 
@@ -1987,14 +2051,16 @@ pub trait HostJavaScriptRuntime {
     ) -> HostResult<()>;
 
     /// Settles a Promise on its owning executor exactly once; cancelled ids are ignored.
+    /// Transfers ownership of the result so the host can reuse its allocations after
+    /// fully materializing the JavaScript value without cloning the Rust tree.
     fn settleHostJavaScriptPromise(
         &mut self,
         id: u64,
-        value: &Value,
+        value: Value,
         reject: bool,
     ) -> HostResult<()>;
 
-    /// Releases the Promise handles owned by the cancelled execution scope.
+    /// Rejects the cancelled scope's pending Promises so JavaScript cleanup can run.
     fn cancelHostJavaScriptPromises(&mut self, scope: &str) -> HostResult<()>;
 
     /// Registers a required synchronous structured binding without JSON text transport.
@@ -2126,6 +2192,14 @@ pub trait HostJavaScriptRuntimeHost: Send + Sync {
         task: HostJavaScriptRuntimeStateTask,
     ) -> HostResult<HostJavaScriptRuntimeStateOutput>;
 
+    /// Enqueues a finite synchronous continuation directly on its owner without waiting for completion.
+    fn enqueueHostJavaScriptRuntimeStateTask(
+        &self,
+        handle: HostJavaScriptRuntimeStateHandle,
+        timeoutMillis: u64,
+        task: HostJavaScriptRuntimeStateTask,
+    ) -> HostResult<()>;
+
     /// Executes one asynchronous operation against an affine JavaScript runtime state.
     fn executeHostJavaScriptRuntimeStateAsyncTask(
         &self,
@@ -2147,6 +2221,9 @@ pub trait HostRuntimeTaskSchedulerHost: Send + Sync {
     fn monotonicTimeMillis(&self) -> HostResult<u64>;
 
     /// Schedules a named one-shot runtime task through the platform execution mechanism.
+    ///
+    /// The closure is synchronous, so hosts with dedicated blocking capacity should
+    /// execute it there instead of on the coordination executor.
     fn scheduleHostRuntimeTask(&self, taskName: &str, task: HostRuntimeTask) -> HostResult<()>;
 
     /// Schedules a named asynchronous runtime task through the platform executor.
@@ -2155,6 +2232,20 @@ pub trait HostRuntimeTaskSchedulerHost: Send + Sync {
         taskName: &str,
         task: HostRuntimeAsyncTask,
     ) -> HostResult<()>;
+
+    /// Schedules an asynchronous task that may perform blocking work.
+    ///
+    /// Hosts with dedicated blocking capacity must isolate these tasks from the
+    /// coordination executor, so one blocked call cannot delay runtime deadlines,
+    /// promise pumps, notification dispatch, or engine steps. Platforms without a
+    /// separate blocking executor may reuse the asynchronous executor.
+    fn scheduleHostRuntimeBlockingAsyncTask(
+        &self,
+        taskName: &str,
+        task: HostRuntimeAsyncTask,
+    ) -> HostResult<()> {
+        self.scheduleHostRuntimeAsyncTask(taskName, task)
+    }
 
     /// Schedules a nonblocking task on the host's reusable affine executor.
     /// Callers must not block the executor or rely on exclusive thread-local state.
@@ -2933,18 +3024,11 @@ mod tests {
         }
     }
 
-    /// Verifies that OpenHarmony does not advertise unimplemented OCR capability.
+    /// Verifies that OpenHarmony advertises its packaged offline OCR implementation.
     #[test]
-    fn ohosDescriptorExcludesUnimplementedCapabilities() {
+    fn ohosDescriptorIncludesOfflineOcr() {
         let descriptor = HostEnvironmentDescriptor::ohos();
-        let actual = descriptorCapabilitySet(&descriptor);
-        let unimplemented = idSet(&["ocr.recognition"]);
-        let advertised: Vec<_> = actual.intersection(&unimplemented).cloned().collect();
-
-        assert!(
-            advertised.is_empty(),
-            "OpenHarmony host descriptor advertises unimplemented capabilities: {advertised:?}"
-        );
+        assert!(descriptorCapabilitySet(&descriptor).contains("ocr.recognition"));
     }
 
     /// Verifies that OpenHarmony onboarding exposes required runtime permissions.

@@ -93,14 +93,48 @@ test('Web host Promise cancellation is scoped and settlements are exact once', a
   const first = context.request('first', {});
   const second = context.request('second', {});
   let cancelledCompleted = false;
-  first.then(() => { cancelledCompleted = true; });
+  const cancelled = first.then(() => { cancelledCompleted = true; });
+  const rejected = assert.rejects(cancelled, reason => reason === 'JavaScript execution was cancelled');
   registry.cancel('first');
   registry.settle(calls[0][0], 'cancelled', false);
   registry.settle(calls[1][0], 'second', false);
   registry.settle(calls[1][0], 'duplicate', false);
   assert.equal(await second, 'second');
-  await Promise.resolve();
+  await rejected;
   assert.equal(cancelledCompleted, false);
+});
+
+/** Ensures cancellation unwinds a suspended operation and releases an already waiting successor. */
+test('Web host cancellation runs finally and releases the next lifecycle operation', async () => {
+  const { context, calls, registry } = runtime();
+  const first = vm.runInContext(`
+    globalThis.completed = [];
+    globalThis.release = null;
+    globalThis.available = new Promise(resolve => { release = resolve; });
+    (async function() {
+      try {
+        await request('weather', {});
+        completed.push('weather');
+      } finally {
+        completed.push('released');
+        release();
+      }
+    })();
+  `, context);
+  const rejected = assert.rejects(first, reason => reason === 'JavaScript execution was cancelled');
+  const next = vm.runInContext(`
+    (async function() {
+      await available;
+      completed.push('before_create');
+      return 'new chat';
+    })();
+  `, context);
+  registry.cancel('weather');
+  await rejected;
+  assert.equal(await next, 'new chat');
+  registry.settle(calls[0][0], 'late weather result', false);
+  await Promise.resolve();
+  assert.deepEqual([...context.completed], ['released', 'before_create']);
 });
 
 /** Ensures submission exceptions release their pending slot and later requests remain usable. */
@@ -237,7 +271,8 @@ test('session cancellation removes interval state and prevents further ticks', a
 /** Guards the required host contract and prevents retired bindings from being reintroduced. */
 test('bridge source exposes only mandatory structured asynchronous transports', () => {
   const host = source('core/crates/foundation/host-api/src/lib.rs');
-  for (const method of ['callHostJavaScriptFunction', 'registerHostJavaScriptAsyncJsonFunction',
+  assert.match(host, /fn callHostJavaScriptFunction\([\s\S]*?\) -> HostResult<Value>;/);
+  for (const method of ['registerHostJavaScriptAsyncJsonFunction',
     'settleHostJavaScriptPromise', 'cancelHostJavaScriptPromises', 'scheduleHostRuntimeCooperativeAsyncTask']) {
     assert.match(host, new RegExp('fn ' + method + '\\([\\s\\S]*?\\) -> HostResult<\\(\\)>;'));
   }
@@ -245,6 +280,10 @@ test('bridge source exposes only mandatory structured asynchronous transports', 
     'core/crates/plugin/javascript-bridge/src/javascript/JsEngine.rs',
     'core/crates/plugin/javascript-bridge/src/javascript/JsLibraries.rs',
     'core/crates/plugin/sdk/src/JsExecutionRuntimeBridge.script.js',
+    'core/crates/plugin/codegen/src/declarations.rs',
+    'core/crates/plugin/codegen/src/runtime_bindings.rs',
+    'core/crates/plugin/sdk/src/chat_runtime.js',
+    'core/crates/plugin/sdk/src/js_sdk/storage_runtime.js',
     'core/crates/plugin/sdk/src/js_sdk/core.rs',
     'core/crates/plugin/sdk/src/toolpkg/ToolPkgComposeDslBridge.rs',
     'core/crates/plugin/sdk/src/toolpkg/ToolPkgRegistrationBridge.rs',
@@ -255,7 +294,7 @@ test('bridge source exposes only mandatory structured asynchronous transports', 
     'core/crates/plugin/javascript-bridge/src/javascript/pako.script.js',
     'plugins/types/core.d.ts', 'plugins/types/index.d.ts',
   ]) {
-    assert.doesNotMatch(source(path), /callToolAsync|callToolSerialized|JsAsyncCallback::Legacy|__operitNativeInvokeToolPkgIpcAsync|__operitParseToolResult|NativeInterface/);
+    assert.doesNotMatch(source(path), /callToolAsync|callToolSerialized|JsAsyncCallback::Legacy|SdkCallback|JsCallbackDelivery|__operitNativeInvokeToolPkgIpcAsync|__operitParseToolResult|NativeInterface/);
   }
   for (const path of ['hosts/web/src/javascript_runtime.rs',
     'hosts/common/operit-host-native-scheduler/src/javascript_runtime.rs']) {
