@@ -1,0 +1,53 @@
+name: Relay Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      arch:
+        description: "Target architecture"
+        required: false
+        default: "aarch64"
+        type: choice
+        options:
+          - "aarch64"
+          - "x86_64"
+
+permissions:
+  contents: read
+
+jobs:
+  build-relay:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      RUST_TOOLCHAIN_VERSION: "1.95.0"
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN_VERSION }}
+          targets: ${{ inputs.arch }}-unknown-linux-gnu
+
+      - name: Install cross-compilation libs
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            gcc-aarch64-linux-gnu \
+            libc6-dev-arm64-cross
+
+      - name: Build relay
+        working-directory: tools/apps/external/relay
+        run: |
+          cargo build --release --target ${{ inputs.arch }}-unknown-linux-gnu
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: operit-relay-linux-${{ inputs.arch }}
+          path: tools/apps/external/relay/target/${{ inputs.arch }}-unknown-linux-gnu/release/operit-relay
+          if-no-files-found: error
+          retention-days: 14
